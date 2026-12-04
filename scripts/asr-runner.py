@@ -10,6 +10,8 @@ Timestamps are chunk-local; the JS adapter adds offsetMs and assigns chunkId.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.metadata
 import json
 import os
 import sys
@@ -33,6 +35,52 @@ def import_backend():
     return WhisperModel
 
 
+def collect_utterances(segments, offset_ms=0, limit_ms=float("inf")):
+    utterances = []
+    for seg in segments:
+        text = str(seg.text or "").strip()
+        if not text:
+            continue
+        start_ms = offset_ms + max(0, round(float(seg.start) * 1000))
+        end_ms = min(limit_ms, max(start_ms, offset_ms + round(float(seg.end) * 1000)))
+        if end_ms > start_ms or limit_ms == float("inf"):
+            row = {"startMs": start_ms, "endMs": end_ms, "text": text, "confidence": None}
+            words = []
+            for word in getattr(seg, "words", None) or []:
+                label = str(word.word or "").strip()
+                if not label or word.start is None or word.end is None:
+                    continue
+                first = max(start_ms, offset_ms + round(float(word.start) * 1000))
+                last = min(end_ms, offset_ms + round(float(word.end) * 1000))
+                if last > first:
+                    words.append({"text": label, "startMs": first, "endMs": last})
+            if words:
+                row["words"] = words
+            utterances.append(row)
+    return utterances
+
+
+def transcribe_with_silero(audio_path, load_model, language):
+    from faster_whisper.audio import decode_audio
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    sample_rate = 16000
+    audio = decode_audio(str(audio_path), sampling_rate=sample_rate)
+    options = VadOptions(min_speech_duration_ms=150, min_silence_duration_ms=400, speech_pad_ms=120)
+    chunks = get_speech_timestamps(audio, options, sampling_rate=sample_rate)
+    spans = []
+    utterances = []
+    model = load_model() if chunks else None
+    for chunk in chunks:
+        start, end = int(chunk["start"]), int(chunk["end"])
+        start_ms, end_ms = round(start * 1000 / sample_rate), round(end * 1000 / sample_rate)
+        spans.append({"startMs": start_ms, "endMs": end_ms})
+        segments, info = model.transcribe(audio[start:end], language=language, beam_size=1, vad_filter=False, word_timestamps=True)
+        utterances.extend(collect_utterances(segments, start_ms, end_ms))
+        language = language or info.language
+    return utterances, language, {"provider": "silero", "spans": spans}
+
+
 def main() -> None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
@@ -42,6 +90,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--model", default=None)
     args = parser.parse_args()
 
     if args.check:
@@ -67,7 +116,9 @@ def main() -> None:
     if not audio_path.is_file():
         fail(f"audioPath does not exist: {audio_path}")
 
-    model_id = os.environ.get("DSH_WHISPER_MODEL", DEFAULT_MODEL)
+    model_id = args.model or os.environ.get("DSH_WHISPER_MODEL", DEFAULT_MODEL)
+    if args.model and not (Path(model_id) / "model.bin").is_file():
+        fail("explicit --model requires an existing local model.bin; no implicit download")
     device = os.environ.get("DSH_WHISPER_DEVICE", DEFAULT_DEVICE)
     compute_type = os.environ.get("DSH_WHISPER_COMPUTE_TYPE", DEFAULT_COMPUTE)
     language = payload.get("language") or os.environ.get("DSH_WHISPER_LANGUAGE") or None
@@ -77,38 +128,35 @@ def main() -> None:
     try:
         # Keep protocol stdout clean: model load/transcribe may print diagnostics.
         sys.stdout = sys.stderr
-        model = WhisperModel(model_id, device=device, compute_type=compute_type)
-        try:
-            segments, info = model.transcribe(
-                str(audio_path),
-                language=language,
-                beam_size=1,
-                vad_filter=True,
-            )
-        except Exception:  # noqa: BLE001 — VAD backend may be unavailable
-            segments, info = model.transcribe(
-                str(audio_path),
-                language=language,
-                beam_size=1,
-                vad_filter=False,
-            )
-        utterances = []
-        for seg in segments:
-            text = str(getattr(seg, "text", "") or "").strip()
-            if not text:
-                continue
-            start_ms = max(0, round(float(seg.start) * 1000))
-            end_ms = max(start_ms, round(float(seg.end) * 1000))
-            utterances.append({
-                "startMs": start_ms,
-                "endMs": end_ms,
-                "text": text,
-                "confidence": None,
-            })
+        def load_model():
+            return WhisperModel(model_id, device=device, compute_type=compute_type)
+
+        vad = None
+        if payload.get("vad") == "silero":
+            utterances, language, vad = transcribe_with_silero(audio_path, load_model, language)
+        else:
+            model = load_model()
+            try:
+                segments, info = model.transcribe(str(audio_path), language=language, beam_size=1, vad_filter=True)
+                utterances = collect_utterances(segments)
+            except Exception:  # Existing offline callers permit recognition without VAD.
+                segments, info = model.transcribe(str(audio_path), language=language, beam_size=1, vad_filter=False)
+                utterances = collect_utterances(segments)
+            language = info.language
+        model_file = Path(model_id) / "model.bin"
+        model_hash = None
+        if model_file.is_file() and (vad is None or vad["spans"]):
+            model_hash = hashlib.sha256(model_file.read_bytes()).hexdigest()
         out = {
             "utterances": utterances,
             "model": model_id,
-            "language": getattr(info, "language", None),
+            "language": language,
+            "vad": vad,
+            "input_sha256": hashlib.sha256(audio_path.read_bytes()).hexdigest(),
+            "recognizer": {"provider": "faster-whisper", "version": importlib.metadata.version("faster-whisper"),
+                "model": model_id, "device": device, "compute_type": compute_type,
+                "model_sha256": model_hash,
+                "confidence_calibrated": False},
         }
     except SystemExit:
         raise

@@ -115,7 +115,7 @@ export function captureArgs({
   onFrame, onStderr = null, onFirst = null,
 } = {}) {
   const args = captureArgs({ source, width, height, fps, ffmpegPath, engine }).slice(1);
-  const child = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   const need = width * height * 3;
   let pending = null;
   let n = 0;

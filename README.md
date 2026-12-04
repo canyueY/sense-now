@@ -747,3 +747,9 @@ Sense Now 基于 SAOS-3624 的 [dsh-see-now](https://github.com/SAOS-3624/dsh-se
 并在此基础上新增字幕优先长视频索引、分块检索、按需音画证据、权限开关、预算硬顶、原子发布和安全边界。
 
 使用、修改和再分发时，请遵守 Apache License 2.0 并保留 `LICENSE` 与 `NOTICE`。
+
+## Sense Now 音画片段与 Memory Bank
+
+Windows 的 UIA Python 环境需要 `comtypes` 与 `Pillow`。使用 `multimodal_episodes` 按显式 `videoKey` 查看本地片段及原始证据锚点。宿主可配置 `mnemosyne` 的 `baseUrl`、`agentId`、`agentToken`、`bankId`、`scope` 与 `taskContextId`。其中 `baseUrl` 使用回环地址，`scope` 使用任务所属的场景 ID。
+
+隔离 Node 启用 `MNEMOSYNE_SENSENOW_MCP=1` 后，`mnemosyne_capture` 接收 `videoKey`、`episodeId`、`idempotencyKey` 和本次用户已确认的 `userConfirmed: true`。每次提交校验权限、来源哈希和相应锚点。回执 `run_id` 可传给 `mnemosyne_episode_read` 的 `episodeRunId`。指定 `anchorItemId` 与 `anchorIndex` 后读取对应的 PNG 或 WAV 数据和哈希。感知中的文本属于未验证材料，冲突记录进入 `NeedsReview`。

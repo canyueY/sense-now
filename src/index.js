@@ -158,9 +158,9 @@ function voiceState() {
   };
 }
 
-export async function apply(ctx) {
+export async function apply(ctx, config = {}) {
   try {
-    return await registerAll(ctx);
+    return await registerAll(ctx, config);
   } catch (e) {
     // 最坏的情况是插件不能用，不是应用起不来
     try { ctx?.logger?.error?.(`[sense-now] failed to load: ${e?.stack ?? e}`); } catch { /* ignore */ }
@@ -169,7 +169,7 @@ export async function apply(ctx) {
   }
 }
 
-async function registerAll(ctx) {
+async function registerAll(ctx, config = {}) {
   const defineTool = await loadDefineTool();
   const disposers = [];
   const log = (m) => { try { ctx?.logger?.info?.(`[sense-now] ${m}`); } catch { /* ignore */ } };
@@ -551,6 +551,9 @@ async function registerAll(ctx) {
   try {
     const videoIndexTool = createVideoIndexTool({
       ctx,
+      rootDir: config.videoIndexRoot || null,
+      mnemosyne: config.mnemosyne || null,
+      perception: config.perception || {},
       ffmpegPath: process.env.DSH_FFMPEG_PATH || 'ffmpeg',
       log,
     });

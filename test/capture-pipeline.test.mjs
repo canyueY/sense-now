@@ -647,9 +647,11 @@ test('R3: 生产 screen-frame adapter 被默认创建；PNG 有效；region 传�
   try {
     let seenSource = null;
     let calls = 0;
+    let deliverLateFrame;
     const fakeSpawn = ({ source, onFrame, width, height }) => {
       seenSource = source;
       const buf = Buffer.alloc(width * height * 3, 40);
+      deliverLateFrame = () => onFrame({ i: 1, t: 1, buf });
       // 立即一帧
       setImmediate(() => onFrame({ i: 0, t: 0, buf }));
       return {
@@ -683,6 +685,9 @@ test('R3: 生产 screen-frame adapter 被默认创建；PNG 有效；region 传�
     assert.ok(calls >= 1);
     await handle.stop();
     const before = calls;
+    // A decoder may already have queued stdout when stop resolves. It must
+    // never replace the retained last frame after the completion boundary.
+    deliverLateFrame();
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(calls, before);
 

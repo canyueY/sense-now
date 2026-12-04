@@ -53,6 +53,7 @@ export function createAsrAdapter({
         language: input.language || null,
         offsetMs,
         chunkId,
+        ...(input.vad === 'silero' ? { vad: 'silero' } : {}),
       });
 
       let raw;
@@ -98,7 +99,8 @@ export function createAsrAdapter({
       if (!validated.ok) return { ...validated, utterances: [], evidence: [] };
 
       onProgress?.({ stage: 'asr', status: 'done', count: validated.utterances.length });
-      return validated;
+      return { ...validated, recognizer: parsed.recognizer || null, inputSha256: parsed.input_sha256 || null,
+        ...(input.vad === 'silero' ? { vad: parsed.vad || null } : {}) };
     },
   };
 }
@@ -159,6 +161,14 @@ export function validateAsrOutput(parsed, {
       evidenceId: eid,
       evidenceIds: [eid],
       chunkId: chunkId || null,
+      ...(Array.isArray(u.words) ? { words: u.words.flatMap((word) => {
+        if (typeof word?.text !== 'string' || !word.text.trim()
+          || !Number.isFinite(word.startMs) || !Number.isFinite(word.endMs)) return [];
+        const first = Math.round(word.startMs) + off;
+        const last = Math.round(word.endMs) + off;
+        return first >= startMs && last <= endMs && last > first
+          ? [{ text: word.text, startMs: first, endMs: last }] : [];
+      }) } : {}),
       localStartMs: Math.round(u.startMs),
       localEndMs: Math.round(u.endMs),
     });

@@ -35,6 +35,7 @@ export function makeEvidence({
   provenance = {},
   clock = () => new Date().toISOString(),
   sourceFile = null,
+  identityChannel = null,
 } = {}) {
   const sMs = Math.round(Number(startMs) || 0);
   const eMs = Math.round(Number(endMs) || sMs);
@@ -43,7 +44,8 @@ export function makeEvidence({
     : (buf ? buf : `${kind}|${sMs}|${eMs}`);
   const ch = contentHash(body);
   const eid = safeId(evidenceIdOf({
-    videoKey, kind, startMs: sMs, endMs: eMs, contentHash: ch,
+    videoKey, kind, startMs: sMs, endMs: eMs,
+    contentHash: identityChannel ? contentHash(`${identityChannel}|${ch}`) : ch,
   }));
   const row = {
     evidenceId: eid,

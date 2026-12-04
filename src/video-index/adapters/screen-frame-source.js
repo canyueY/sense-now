@@ -58,6 +58,9 @@ export function createScreenFrameSource({
             }
           },
         });
+        // Observe startup/decoder errors immediately, before a later stop call.
+        // A failed source still produces no frames and cannot become ready.
+        childHandle?.done?.catch?.(() => {});
       } catch (e) {
         const err = new Error(`screen frame source failed: ${e.message}`);
         err.code = 'FRAME_UNAVAILABLE';

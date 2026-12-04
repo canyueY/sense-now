@@ -11,7 +11,7 @@ export const CAPABILITY_STATES = Object.freeze([
 export const INDEX_STATUSES = Object.freeze(['building', 'ready', 'degraded', 'failed']);
 
 export const EVIDENCE_KINDS = Object.freeze([
-  'subtitle', 'asr', 'frame', 'audio', 'event', 'metadata',
+  'subtitle', 'asr', 'ocr', 'uia', 'frame', 'audio', 'event', 'metadata',
 ]);
 
 export const BINDING_STATES = Object.freeze([

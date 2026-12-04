@@ -16,12 +16,22 @@ export function createLoopbackRecorderAdapter({
   scriptPath = process.env.DSH_LOOPBACK_RUNNER || DEFAULT_LOOPBACK_SCRIPT,
   checkProcess = null,
   env = process.env,
+  deviceId = null,
+  channel = 'system_mix',
 } = {}) {
+  const channelArgs = channel === 'mic_input' ? ['--mic-input'] : [];
   let availability = null;
   let child = null;
   let segments = [];
   let listeners = [];
   let status = 'idle';
+  let flushed = false;
+  let lastError = null;
+  let failureReason = null;
+  let stderrTail = '';
+  let exitCode = null;
+  let endpoint = null;
+  let backend = null;
 
   async function check() {
     if (availability) return availability;
@@ -30,7 +40,7 @@ export function createLoopbackRecorderAdapter({
       env,
     }));
     try {
-      const r = await invoke(pythonPath, [scriptPath, '--check']);
+      const r = await invoke(pythonPath, [scriptPath, '--check', ...channelArgs]);
       const line = String(r.stdout || '').trim().split('\n').pop() || '{}';
       let info;
       try { info = JSON.parse(line); } catch { info = {}; }
@@ -54,8 +64,9 @@ export function createLoopbackRecorderAdapter({
     return () => { listeners = listeners.filter((x) => x !== fn); };
   }
 
-  async function start({ outDir, durationSec = null, continuous = true } = {}) {
+  async function start({ outDir, durationSec = null, continuous = true, signal } = {}) {
     const avail = await check();
+    if (signal?.aborted) return { ok: false, reason: 'cancelled' };
     if (!avail.ok) {
       return { ok: false, reason: 'unavailable', detail: avail.detail };
     }
@@ -63,15 +74,25 @@ export function createLoopbackRecorderAdapter({
     mkdirSync(outDir, { recursive: true });
     segments = [];
     status = 'recording';
-    const args = [scriptPath, '--out', outDir];
+    flushed = false;
+    lastError = null;
+    failureReason = null;
+    stderrTail = '';
+    exitCode = null;
+    endpoint = null;
+    backend = null;
+    const args = [scriptPath, '--out', outDir, ...channelArgs];
+    if (deviceId != null) args.push('--device', String(deviceId));
     if (continuous) args.push('--continuous');
     if (durationSec != null) args.push('--duration', String(durationSec));
     child = spawn(pythonPath, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       env,
     });
     let buf = '';
+    child.stdin.on('error', () => {});
+    child.stderr.on('data', (data) => { stderrTail = (stderrTail + String(data)).slice(-4000); });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (d) => {
       buf += d;
@@ -82,6 +103,13 @@ export function createLoopbackRecorderAdapter({
         if (!line.trim()) continue;
         try {
           const ev = JSON.parse(line);
+          if (ev.type === 'start' && ev.channel === channel) {
+            endpoint = ev.deviceId || null;
+            backend = ev.backend || null;
+          }
+          if (ev.type === 'stop') flushed = ev.flushed === true;
+          if (ev.type === 'error' && ev.recoverable !== true) failureReason = ev.reason || null;
+          if (ev.type === 'error') lastError = `${ev.reason || 'error'}: ${ev.detail || ''}`.slice(0, 1000);
           if (ev.type === 'segment') {
             segments.push(ev);
             for (const fn of listeners) {
@@ -91,7 +119,9 @@ export function createLoopbackRecorderAdapter({
         } catch { /* ignore bad line */ }
       }
     });
-    child.on('exit', () => {
+    child.on('error', (error) => { lastError = error.message; });
+    child.on('close', (code) => {
+      exitCode = code;
       status = 'stopped';
       child = null;
     });
@@ -101,23 +131,23 @@ export function createLoopbackRecorderAdapter({
   async function stop({ gracefulMs = 5_000 } = {}) {
     if (!child?.pid) {
       status = 'stopped';
-      return { ok: true, segments: [...segments], flushed: true };
+      return { ok: exitCode === 0, segments: [...segments], flushed, error: lastError || stderrTail, exitCode, endpoint, backend, failureReason };
     }
     const pid = child.pid;
-    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    try { child.stdin.end('stop\n'); } catch { /* forced-stop timer remains */ }
     await new Promise((resolve) => {
       const t = setTimeout(() => {
         killProcessTree(pid);
         resolve();
       }, gracefulMs);
-      child.once('exit', () => {
+      child.once('close', () => {
         clearTimeout(t);
         resolve();
       });
     });
     status = 'stopped';
     child = null;
-    return { ok: true, segments: [...segments], flushed: true };
+    return { ok: exitCode === 0, segments: [...segments], flushed, error: lastError || stderrTail, exitCode, endpoint, backend, failureReason };
   }
 
   return {

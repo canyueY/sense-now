@@ -13,6 +13,9 @@ import {
   sanitizeEvidenceIds,
 } from './video-index/evidence-package.js';
 import { TOOL_TIMEOUT_MS } from './tool-spec.js';
+import { createMnemosyneBridge } from './mnemosyne.js';
+import { buildMultimodalEpisodes } from './video-index/multimodal-episode.js';
+import { captureLive, localRecognizers } from './live-perception.js';
 import { estimateTextTokens } from './video-index/token-gate.js';
 import { labelForUtterance, listCharacterIdentities, characterIdentityDetail } from './video-index/character-identity.js';
 
@@ -147,6 +150,10 @@ export function videoIndexToolSpec() {
       + '- `index` — index a local file (`path`) or Bilibili URL (`url`). Same source reuses ready index unless `rebuild:true`.\n'
       + '- `query` — retrieve evidence for a question (does NOT invent the final answer).\n'
       + '- `evidence` — fetch controlled evidence refs by id / time range.\n'
+      + '- `mnemosyne_capture` — import one indexed episode through the scoped local Mnemosyne MCP; requires episodeId, userConfirmed, and idempotencyKey. Never verifies claims.\n'
+      + '- `mnemosyne_episode_read` — read an authorized episode receipt or an explicitly indexed PNG/WAV excerpt.\n'
+      + '- `multimodal_episodes` — read source-linked local episodes for one explicit capture key.\n'
+      + '- `live_capture` — acquire a bounded desktop region with Windows UIA / OCR fallback and local speech recognition. Requires userConfirmed and region; durationSec 1..15. captureAudio:true records system mix. captureMic:true additionally requires micConfirmed:true and records a separate microphone track. Writes the local index only.\n'
       + '- `zoom` — request a local zoom frame for an indexed time range (budget-limited).\n'
       + '- `status` / `list` / `remove` — inspect or delete one videoKey.\n'
       + '- `job_status` / `job_cancel` / `job_resume` — background long-video jobs.\n'
@@ -167,7 +174,7 @@ export function videoIndexToolSpec() {
     parameters: {
       action: {
         type: 'string',
-        description: 'index | query | evidence | zoom | status | list | remove | cleanup | job_status | job_cancel | job_resume | capture_start | capture_stop | refine | execute_refinement | identity_resolve | identity_list | identity_detail | identity_confirm | identity_deny | identity_rename | identity_link | identity_unlink | identity_merge | identity_split | identity_undo',
+        description: 'index | query | evidence | live_capture | multimodal_episodes | mnemosyne_capture | mnemosyne_episode_read | zoom | status | list | remove | cleanup | job_status | job_cancel | job_resume | capture_start | capture_stop | refine | execute_refinement | identity_resolve | identity_list | identity_detail | identity_confirm | identity_deny | identity_rename | identity_link | identity_unlink | identity_merge | identity_split | identity_undo',
       },
       planHash: {
         type: 'string',
@@ -182,6 +189,17 @@ export function videoIndexToolSpec() {
         description: 'With index background: known/estimated duration in ms (required for planning when not in metadata)',
       },
       jobId: { type: 'string', description: 'Background job id' },
+      episodeRunId: { type: 'string', description: 'Server-issued Sense Now episode run ID' },
+      anchorItemId: { type: 'string', description: 'Explicit recognized evidence ID for an excerpt' },
+      anchorIndex: { type: 'integer', description: 'Zero-based OCR region or ASR segment index' },
+      episodeId: { type: 'string', description: 'Explicit episode ID returned by multimodal_episodes' },
+      idempotencyKey: { type: 'string', description: 'Required with mnemosyne_capture; reuse only for exactly the same input' },
+      expectedIndexVersion: { type: 'string', description: 'Optional index revision precondition for mnemosyne_capture' },
+      requestId: { type: 'string', description: 'Optional request correlation id' },
+      durationSec: { type: 'integer', description: 'live_capture only: 1..15 seconds, default 4' },
+      captureAudio: { type: 'boolean', description: 'live_capture only: explicitly record system-mix loopback; default false' },
+      captureMic: { type: 'boolean', description: 'live_capture only: record a separate mic_input track; default false; requires micConfirmed' },
+      micConfirmed: { type: 'boolean', description: 'live_capture only: true when the user explicitly authorized microphone recording for this capture' },
       region: {
         type: 'json',
         description: 'With capture_start: manual {x,y,width,height} screen region',
@@ -363,12 +381,15 @@ export function createVideoIndexTool({
   ffmpegPath = process.env.DSH_FFMPEG_PATH || 'ffmpeg',
   log = () => {},
   adapters = {},
+  mnemosyne = null,
+  perception = {},
 } = {}) {
+  const memoryBridge = createMnemosyneBridge(mnemosyne);
   const resolvedRoot = rootDir || videoIndexRoot();
   const eng = engine || createVideoIndexEngine({
     rootDir: resolvedRoot,
     ffmpegPath,
-    adapters,
+    adapters: { ...localRecognizers(perception), ...adapters },
     log,
   });
 
@@ -394,6 +415,41 @@ export function createVideoIndexTool({
     async route(args = {}, run = {}) {
       const action = String(args.action || '').toLowerCase();
       const signal = run?.signal ?? null;
+
+      if (action === 'live_capture') {
+        const result = await captureLive(eng, args, perception, { signal, ffmpegPath });
+        return { text: result.ok ? '实时材料与识别结果已写入本地索引。' : '实时材料部分可用，识别缺口见 capabilities 和 errors。', meta: result };
+      }
+
+      if (action === 'multimodal_episodes') {
+        if (typeof args.videoKey !== 'string' || !/^capture:[0-9a-f-]{36}$/i.test(args.videoKey)) {
+          throw new Error('explicit_capture_key_required');
+        }
+        const { manifest, metadata, evidenceIndex, utterances } = eng.store.loadIndex(args.videoKey);
+        const rootSourceId = `sense-now:${args.videoKey}`;
+        const episodes = metadata.capture?.root_source_id === rootSourceId
+          ? buildMultimodalEpisodes(rootSourceId, evidenceIndex, utterances) : [];
+        return { text: `本地音画片段：${episodes.length}`, meta: { videoKey: args.videoKey, indexVersion: manifest.indexVersion, episodes } };
+      }
+
+      if (action === 'mnemosyne_capture') {
+        if (!memoryBridge) return { text: 'Mnemosyne bridge unavailable: explicit host target and agent credentials required.', meta: { ok: false, saved: false, reason: 'mnemosyne_unconfigured' } };
+        const receipt = await memoryBridge.capture(eng, args, { signal });
+        return { text: `已写入 Mnemosyne 未验证感知材料：${receipt.run_id}；未激活知识。`, meta: receipt };
+      }
+
+      if (action === 'mnemosyne_episode_read') {
+        if (!memoryBridge) throw new Error('mnemosyne_unconfigured');
+        if (typeof args.episodeRunId !== 'string' || !/^sn_[a-f0-9]{32}$/.test(args.episodeRunId)) {
+          throw new Error('explicit_episode_required');
+        }
+        const { anchorItemId, anchorIndex } = args;
+        if (anchorItemId !== undefined && (typeof anchorItemId !== 'string' || !Number.isInteger(anchorIndex) || anchorIndex < 0)) {
+          throw new Error('explicit_anchor_required');
+        }
+        const result = await memoryBridge.read({ runId: args.episodeRunId, itemId: anchorItemId, anchorIndex }, { signal });
+        return { text: result.media_type ? `已定位原始素材片段（${result.media_type}）。` : '已读取音画片段回执。', meta: result };
+      }
 
       if (action === 'index') {
         const kind = String(args.source || (args.url ? 'bilibili' : 'file')).toLowerCase();
