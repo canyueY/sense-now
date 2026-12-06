@@ -11,7 +11,7 @@ import { sha256 } from '../src/packet-contract.js';
 import { ruleId } from '../src/evolution/policy-rules.js';
 
 const { SN_ACCEPT_DIR: dir, SN_ACCEPT_OUT: out, SN_ACCEPT_URL: baseUrl, SN_ACCEPT_TOKEN: agentToken,
-  SN_PLAN, SN_INPUTS, SN_ASR_PYTHON, SN_OCR_PYTHON } = process.env;
+  SN_PLAN, SN_INPUTS, SN_ASR_PYTHON, SN_OCR_PYTHON, SN_ASR_WORKERS } = process.env;
 assert.ok(dir && out && agentToken && /^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl ?? ''));
 const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const save = (name, value) => writeFileSync(join(out, name), JSON.stringify(value, null, 2) + '\n', 'utf8');
@@ -26,7 +26,7 @@ const { size, mtimeMs } = statSync(plan.video);
 const index = { manifest: { indexVersion: `v3-${plan.hashes.video.slice(0, 16)}` },
   metadata: { path: plan.video, size, mtimeMs, fingerprint: contentHash(`${plan.video}|${size}|${mtimeMs}`) } };
 const asr = createAsrAdapter({ name: 'faster-whisper', command: SN_ASR_PYTHON,
-  args: [join(script, 'asr-runner.py'), '--model', plan.model, '--deterministic'], timeoutMs: 120000 });
+  args: [join(script, 'asr-runner.py'), '--model', plan.model, '--deterministic'], timeoutMs: 360000 });
 const ocr = createOcrWorker({ pythonPath: SN_OCR_PYTHON, scriptPath: join(script, 'ocr-runner.py') });
 const hints = { appOrChannel: 'v3_offscreen', sceneKey: 'slide_talk', topicKey: 'sense_now',
   personKey: 'narrator', topicHint: 'Sense Now' };
@@ -76,13 +76,25 @@ async function vision(candidates, options) {
 }
 
 async function speech(chunks, options) {
-  const recognized = [];
-  for (const row of chunks) {
-    const response = await asr.analyze({ audioPath: row.path, videoKey, vad: 'silero', offsetMs: row.startMs,
-      ...(options.initialPrompt ? { initialPrompt: options.initialPrompt } : {}) });
-    if (!response.ok || response.inputSha256 !== row.sha256 || !response.recognizer || response.vad?.provider !== 'silero') {
-      throw new Error(`Whisper receipt invalid at ${row.startMs}: ${response.reason || response.detail || 'digest/provider'}`);
+  const responses = [];
+  let next = 0;
+  const workers = Number(SN_ASR_WORKERS ?? 1);
+  assert.ok(Number.isInteger(workers) && workers >= 1 && workers <= 6);
+  await Promise.all(Array.from({ length: Math.min(workers, chunks.length) }, async () => {
+    while (next < chunks.length) {
+      const i = next++;
+      const row = chunks[i];
+      const response = await asr.analyze({ audioPath: row.path, videoKey, vad: 'silero', offsetMs: row.startMs,
+        ...(options.initialPrompt ? { initialPrompt: options.initialPrompt } : {}) });
+      if (!response.ok || response.inputSha256 !== row.sha256 || !response.recognizer || response.vad?.provider !== 'silero') {
+        throw new Error(`Whisper receipt invalid at ${row.startMs}: ${response.reason || response.detail || 'digest/provider'}`);
+      }
+      console.log(`${request.name} ASR ${row.startMs}-${row.endMs} ${response.utterances.length} utterances`);
+      responses[i] = response;
     }
+  }));
+  return chunks.map((row, i) => {
+    const response = responses[i];
     const anchor = add('audio', `audio-${row.startMs}`, row.startMs, row.endMs, {
       contentHash: `sha256:${row.sha256}`, sourceFile: relative(dir, row.path),
       provenance: { root_source_id: root, channel: 'file_audio' },
@@ -96,11 +108,9 @@ async function speech(chunks, options) {
         provenance: { root_source_id: root, channel: 'file_audio', derived_from: [anchor.evidenceId], source_sha256: [row.sha256] } });
       return observed;
     });
-    console.log(`${request.name} ASR ${row.startMs}-${row.endMs} ${utterances.length} utterances`);
-    recognized.push({ startMs: row.startMs, endMs: row.endMs, sha256: row.sha256,
-      recognizer: response.recognizer, vad: response.vad, utterances });
-  }
-  return recognized;
+    return { startMs: row.startMs, endMs: row.endMs, sha256: row.sha256,
+      recognizer: response.recognizer, vad: response.vad, utterances };
+  });
 }
 
 // The fixture supplies time-windowed file decoding to the normal plugin tool. Capture admission,
