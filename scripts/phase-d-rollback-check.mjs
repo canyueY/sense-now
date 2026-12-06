@@ -16,28 +16,33 @@ export function compareRollback(before, after) {
       }) })),
   });
   function clocks(a, b, path) {
-    if (!a || !b) return;
     for (const key of stamp) {
-      const deltaMs = Math.abs(a[key] - b[key]);
-      if (deltaMs !== 0) times.push({ path: [...path, key], before: a[key] ?? null, after: b[key] ?? null,
-        deltaMs: Number.isFinite(deltaMs) ? deltaMs : null });
+      const before = a?.[key] ?? null;
+      const after = b?.[key] ?? null;
+      const deltaMs = Number.isFinite(before) && Number.isFinite(after) ? Math.abs(before - after) : null;
+      if (deltaMs !== 0) times.push({ path: [...path, key], before, after, deltaMs });
     }
   }
-  before.audio.forEach(({ utterances }, i) => utterances.forEach((row, j) => {
-    const peer = after.audio[i]?.utterances[j];
-    const path = ['audio', i, 'utterances', j];
-    clocks(row, peer, path);
-    for (const key of ['words', 'correctedWords']) {
-      row[key]?.forEach((word, k) => clocks(word, peer?.[key]?.[k], [...path, key, k]));
-    }
-  }));
+  function compareRows(left = [], right = [], compare) {
+    for (let i = 0; i < Math.max(left.length, right.length); i++) compare(left[i], right[i], i);
+  }
+  compareRows(before.audio, after.audio, (left, right, i) => {
+    compareRows(left?.utterances, right?.utterances, (row, peer, j) => {
+      const path = ['audio', i, 'utterances', j];
+      clocks(row, peer, path);
+      for (const key of ['words', 'correctedWords']) {
+        compareRows(row?.[key], peer?.[key], (word, other, k) => clocks(word, other, [...path, key, k]));
+      }
+    });
+  });
   const rawHashes = [before, after].map((run) => sha256(JSON.stringify(run)));
   const stableHashes = [before, after].map((run) => sha256(JSON.stringify(stable(run))));
   const unmatched = required.filter((key) => !isDeepStrictEqual(before[key], after[key]));
   if (!isDeepStrictEqual(stable(before).audio, stable(after).audio)) unmatched.push('audio');
   const stableBytesIdentical = stableHashes[0] === stableHashes[1];
-  const maxDeltaMs = times.some(({ deltaMs }) => deltaMs === null) ? null : Math.max(0, ...times.map(({ deltaMs }) => deltaMs));
-  return { stableBytesIdentical, stableHashes, rawHashes, timeDifferenceCount: times.length, maxDeltaMs,
+  const uncomparableTimeFieldCount = times.filter(({ deltaMs }) => deltaMs === null).length;
+  const maxDeltaMs = Math.max(0, ...times.map(({ deltaMs }) => deltaMs ?? 0));
+  return { stableBytesIdentical, stableHashes, rawHashes, timeDifferenceCount: times.length, uncomparableTimeFieldCount, maxDeltaMs,
     timeDifferences: times, differingStrictSections: unmatched,
-    passed: stableBytesIdentical && maxDeltaMs !== null && maxDeltaMs <= 20 };
+    passed: stableBytesIdentical && uncomparableTimeFieldCount === 0 && maxDeltaMs <= 20 };
 }
