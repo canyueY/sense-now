@@ -220,10 +220,10 @@ try {
   // does not change the simulated feedback. Anchor the decision to the same cue.
   const trainingAlias = plan.archivedTrainingFeedback;
   const alias = trainingAlias.alias;
-  const aliasFeedback = (await act('capture_decision', { videoKey,
+  const aliasFeedback = await act('capture_decision', { videoKey,
     evidenceIds: sourceSelection(trainingAlias.startMs, trainingAlias.endMs), idempotencyKey: 'train-observed-product-alias',
     userConfirmed: true, decisionAction: 'corrected', reasonTag: 'archived_train_observed_term_fix', contentSignature: 'term_fix',
-    corrections: [{ raw: alias, corrected: 'Sense Now', scope: 'domain_lexicon' }] })).meta;
+    corrections: [{ raw: alias, corrected: 'Sense Now', scope: 'domain_lexicon' }] });
   decisions.push(aliasFeedback.decision);
   const utility = await act('capture_utility', { packetIds: [...hits.keys()] });
   assert.equal(Object.values(utility.retrievalHits).reduce((a, b) => a + b, 0), 50);
