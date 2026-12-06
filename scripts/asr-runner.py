@@ -91,6 +91,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--model", default=None)
+    parser.add_argument("--deterministic", action="store_true", help="Use single-thread CPU and disable sampling fallback")
     args = parser.parse_args()
 
     if args.check:
@@ -124,6 +125,10 @@ def main() -> None:
     language = payload.get("language") or os.environ.get("DSH_WHISPER_LANGUAGE") or None
     prompt = payload.get("initial_prompt")
     priming = {"initial_prompt": prompt.strip()[:384]} if isinstance(prompt, str) and prompt.strip() else {}
+    if args.deterministic:
+        if device != "cpu":
+            fail("deterministic acceptance requires CPU")
+        priming["temperature"] = 0.0
 
     WhisperModel = import_backend()
     real_stdout = sys.stdout
@@ -131,7 +136,8 @@ def main() -> None:
         # Keep protocol stdout clean: model load/transcribe may print diagnostics.
         sys.stdout = sys.stderr
         def load_model():
-            return WhisperModel(model_id, device=device, compute_type=compute_type)
+            return WhisperModel(model_id, device=device, compute_type=compute_type,
+                                **({"cpu_threads": 1} if args.deterministic else {}))
 
         vad = None
         if payload.get("vad") == "silero":
