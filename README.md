@@ -771,3 +771,6 @@ Windows 的 UIA Python 环境需要 `comtypes` 与 `Pillow`。使用 `multimodal
 Tier-0 只适用于宿主通过 `evolution.tier0Files` 登记的低风险本地视频。`approve_proposal` 需要针对明确的提案 ID 确认，批准后可使用 `index` 的 `useTier0: true` 读取对应文件。窗口与物理麦克风继续沿用各自的采集授权，记忆提交仍要求用户确认。
 
 宿主可设置 `developerMode: { enabled: true, outputFormat: 'both', outputDir, shadowPolicyVersion }`，在独立目录保存 Markdown 和 JSON 读取报告。`shadowPolicyVersion` 对同一批候选做只读对照。运行 `python scripts/accept-phase-d-step3.py --core <Core 工作树> --output-dir <报告目录>` 可使用合成视频、真实回环 HTTP 和两个临时 SQLite Bank 复验审批、Quarantine、撤权、同步与回滚。
+### ASR 词表纠偏
+
+阶段 D 默认在 ASR 转写后按已确认的字面别名做确定性纠偏。纠偏记录保留原文、规则 ID、原文 UTF-16 范围和替换文本，原始词级时码保留，纠偏投影带 `origin_verified=false`。开发者报告中的 `appliedAsrCorrections` 和 `asrCorrectionsByRule` 只计实际替换。若宿主需要对照词表提示实验，可显式设置 `evolution.enableAsrLexiconPrompt: true`。

@@ -94,7 +94,8 @@ export function buildMultimodalEpisodes(rootSourceId, evidence, utterances) {
       || startMs < Math.max(row.startMs, wav.startMs) || endMs > Math.min(row.endMs, wav.endMs) || endMs <= startMs) continue;
     const source = anchor(wav);
     const range = { startMs: startMs - wav.startMs, endMs: endMs - wav.startMs };
-    windowAt(startMs).audio.push({ ...anchor(row), startMs, endMs, text, channel: wav.provenance.channel, source, wavRange: range,
+    windowAt(startMs).audio.push({ ...anchor(row), startMs, endMs, text: utterance.rawText ?? text,
+      channel: wav.provenance.channel, source, wavRange: range,
       words: (utterance.words ?? []).map((word) => ({ text: word.text, startMs: word.startMs - wav.startMs,
         endMs: word.endMs - wav.startMs })).filter((word) => word.startMs >= range.startMs && word.endMs <= range.endMs
           && word.endMs > word.startMs) });

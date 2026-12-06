@@ -43,7 +43,7 @@ def aligned_chars(gold, observed):
 def score_asr(run, plan):
     left, right = run["intervalMs"]
     utterances = sorted([u for clip in run["audio"] for u in clip["utterances"]], key=lambda row: row["startMs"])
-    words = [word for u in utterances for word in u["words"]]
+    words = [word for u in utterances for word in u.get("correctedWords", u["words"])]
     rows = [cue for cue in plan["subtitleCues"] if cue["startMs"] >= left and cue["endMs"] <= right]
     gold = normalize("".join(row["text"] for row in rows))
     observed = normalize("".join(row["text"] for row in utterances))
@@ -71,7 +71,8 @@ def score_asr(run, plan):
             "fullCER": edits / len(gold), "termOccurrences": len(term_rows), "termHits": hit_count,
             "termHitRate": hit_count / len(term_rows), "termCharacters": term_chars, "termErrors": term_errors,
             "termCER": term_errors / term_chars, "termRows": term_rows,
-            "ruleOnlyFields": len(fields), "distinctRuleOnlyFields": len(unique_fields), "initialPrompt": run["policyPrompt"]}
+            "ruleOnlyFields": len(fields), "distinctRuleOnlyFields": len(unique_fields), "initialPrompt": run["policyPrompt"],
+            "appliedAsrCorrections": sum(len(u.get("lexiconCorrections", [])) for u in utterances)}
 
 
 def score_vision(run, plan):
@@ -111,6 +112,8 @@ def score(plan, out):
         "fullCERImprovement": a["fullCER"] - b["fullCER"],
         "highValueWindowRecall": b["keyWindowsCovered"] / a["keyWindowsCovered"],
         "highValueFrameRetention": sum(r["retained"] for r in b["keyWindows"]) / sum(r["retained"] for r in a["keyWindows"]),
+        "qualityPassed": b["fullErrors"] <= a["fullErrors"] and b["termErrors"] < a["termErrors"] and b["appliedAsrCorrections"] > 0,
     }
     (out / "metrics.json").write_text(json.dumps({"passes": rows, "paired": difference}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(difference), flush=True)
+    return difference

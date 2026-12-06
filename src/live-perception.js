@@ -16,6 +16,7 @@ import { createBuildingManifest } from './video-index/schema.js';
 import { buildMultimodalEpisodes } from './video-index/multimodal-episode.js';
 import { makeEvidence } from './video-index/evidence-factory.js';
 import { encodePng } from './png.js';
+import { withAsrPostprocessor } from './evolution/asr-lexicon.js';
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const FRAME_FPS = 2;
@@ -106,15 +107,16 @@ async function indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir
     && u.endMs <= startMs + span.endMs && u.endMs > u.startMs))) {
     return { capture: 'ready', asr: 'degraded', error: `${channel}_asr_text_or_time_missing` };
   }
-  const text = segments.map((u) => u.text).join(' ');
+  const text = segments.map((u) => u.rawText ?? u.text).join(' ');
   const reading = makeEvidence({ videoKey, kind: 'asr', startMs: segments[0].startMs, endMs: segments.at(-1).endMs, text, identityChannel: channel,
     provenance: { adapter: 'faster-whisper', version: result.recognizer.version, recognizer: result.recognizer,
       channel, audioScope: channel, root_source_id, derived_from: [audio.evidenceId], source_sha256: [sha256],
       vad: { provider: 'silero', time_basis: 'wav_start', spans } } });
   reading.text = text;
   evidence.push(reading);
-  for (const { text, startMs, endMs, words } of segments) {
-    utterances.push({ text, startMs, endMs, source: 'asr', modality: 'asr', channel, words, evidenceId: reading.evidenceId });
+  for (const { text, startMs, endMs, words, rawText, lexiconCorrections, correctedWords } of segments) {
+    utterances.push({ text, startMs, endMs, source: 'asr', modality: 'asr', channel, words, evidenceId: reading.evidenceId,
+      ...(rawText !== undefined ? { rawText, lexiconCorrections, correctedWords, origin_verified: false, claim_confidence_delta: 0 } : {}) });
   }
   return { capture: 'ready', asr: 'ready' };
 }
@@ -306,7 +308,8 @@ export async function captureLive(engine, args, config = {}, {
     for (const track of tracks) {
       if (signal?.aborted) throw new Error('live_capture_cancelled');
       const result = capabilities[track.capability] === 'unavailable' ? { capture: 'unavailable', asr: 'unavailable' }
-        : await indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir, asr: providers.asr, signal, evidence, utterances,
+        : await indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir,
+          asr: withAsrPostprocessor(providers.asr, priming?.asrPostprocess), signal, evidence, utterances,
           initialPrompt: priming?.initialPrompt });
       capabilities[track.capability] = result.capture;
       audioResults[track.channel] = result;

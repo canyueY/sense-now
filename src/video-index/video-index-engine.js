@@ -17,6 +17,7 @@ import {
   normalizeSubtitles, subtitleEvents, loadSubtitleFile,
 } from './adapters/subtitle-adapter.js';
 import { createWhisperAsrAdapter } from './adapters/whisper-asr.js';
+import { withAsrPostprocessor } from '../evolution/asr-lexicon.js';
 import { createOcrAdapter } from './adapters/ocr-adapter.js';
 import { createEntityAdapter } from './adapters/entity-adapter.js';
 import { createPyannoteAudioVisualAdapter } from './adapters/pyannote-runner.js';
@@ -170,7 +171,7 @@ export function createVideoIndexEngine({
   const store = createIndexStore({ rootDir });
   const fileSource = adapters.fileSource || createFileSource({ clock });
   const bilibiliSource = adapters.bilibiliSource || createBilibiliSource({ clock });
-  const asr = adapters.asr || createWhisperAsrAdapter();
+  const baseAsr = adapters.asr || createWhisperAsrAdapter();
   const ocr = adapters.ocr || createOcrAdapter({});
   const entity = adapters.entity || createEntityAdapter({});
   const audioVisual = adapters.audioVisual || createPyannoteAudioVisualAdapter();
@@ -200,6 +201,7 @@ export function createVideoIndexEngine({
   } = {}) {
     const policy = normalizeAnalysisPolicy(rawPolicy, { capabilities: capOpts });
     const initialPrompt = sourceDescriptor?.initialPrompt;
+    const asr = withAsrPostprocessor(baseAsr, sourceDescriptor?.asrPostprocess);
     aborted(signal);
     if (!chunk || (chunk.startMs == null && !chunk.chunkId && !sourceDescriptor?.captureBundle)) {
       throw new Error('chunk required');
@@ -741,9 +743,11 @@ export function createVideoIndexEngine({
       secondPassConfirmation = null,
       durationMs: hintedDurationMs = null,
       initialPrompt,
+      asrPostprocess,
       perceptionFrameFilter,
       perceptionTextObserver,
     } = options;
+    const asr = withAsrPostprocessor(baseAsr, asrPostprocess);
 
     aborted(signal);
     // rawPolicy === undefined → 未传，兼容旧路径；显式 {} / 对象 → 启用新管线
@@ -1544,7 +1548,9 @@ export function createVideoIndexEngine({
     signal,
     analysisPolicy: rawPolicy = undefined,
     initialPrompt,
+    asrPostprocess,
   } = {}) {
+    const asr = withAsrPostprocessor(baseAsr, asrPostprocess);
     aborted(signal);
     if (!videoKey || !planHash) {
       return { ok: false, reason: 'missing_args' };
@@ -2849,7 +2855,9 @@ export function createVideoIndexEngine({
     confirmation = null,
     retryPlan = null,
     initialPrompt,
+    asrPostprocess,
   } = {}) {
+    const asr = withAsrPostprocessor(baseAsr, asrPostprocess);
     // 二次分析确认：ask/auto_once 守卫（无 URL 时也可仅确认计划）
     if (confirmation?.planHash || retryPlan) {
       const view = loadQueryableIndex(videoKey);
@@ -3044,7 +3052,7 @@ export function createVideoIndexEngine({
       videoKey,
       durationMs: descriptor.durationMs || 0,
       sourceMode: 'refine',
-      sourceDescriptor: attachIndexOptionsToDescriptor(descriptor, { initialPrompt }),
+      sourceDescriptor: attachIndexOptionsToDescriptor(descriptor, { initialPrompt, asrPostprocess }),
       capabilities: policy ? { asr: policy.asr.mode === 'full' ? 'on' : policy.asr.mode === 'off' ? 'off' : 'auto' } : { asr: 'auto' },
       execution: 'background',
       analysisPolicy: policy || undefined,

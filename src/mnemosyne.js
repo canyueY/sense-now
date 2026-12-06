@@ -49,7 +49,8 @@ export function buildCapture(engine, args, target, episode = null) {
       item.content_base64 = data.toString('base64');
     } else if (e.kind === 'subtitle' || e.kind === 'asr' || e.kind === 'ocr' || e.kind === 'uia') {
       const records = [...(view.index.subtitles || []), ...(view.index.subtitleSegments || []), ...(view.index.utterances || [])];
-      const text = e.text ?? records.find((r) => r.evidenceId === e.evidenceId || r.evidenceIds?.includes(e.evidenceId))?.text;
+      const record = records.find((r) => r.evidenceId === e.evidenceId || r.evidenceIds?.includes(e.evidenceId));
+      const text = e.text ?? record?.rawText ?? record?.text;
       if (typeof text !== 'string' || !text.trim() || text.length > 16000) throw new Error('capture_text_unavailable');
       item.text = text;
       data = Buffer.from(text, 'utf8');

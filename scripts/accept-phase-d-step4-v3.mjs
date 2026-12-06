@@ -9,6 +9,7 @@ import { createOcrWorker } from '../src/video-index/adapters/ocr-worker.js';
 import { contentHash, videoKeyOf } from '../src/video-index/ids.js';
 import { sha256 } from '../src/packet-contract.js';
 import { ruleId } from '../src/evolution/policy-rules.js';
+import { compareRollback } from './phase-d-rollback-check.mjs';
 
 const { SN_ACCEPT_DIR: dir, SN_ACCEPT_OUT: out, SN_ACCEPT_URL: baseUrl, SN_ACCEPT_TOKEN: agentToken,
   SN_PLAN, SN_INPUTS, SN_ASR_PYTHON, SN_OCR_PYTHON, SN_ASR_WORKERS } = process.env;
@@ -38,6 +39,7 @@ const native = new MnemosyneNativeAdapter(mnemosyne);
 let request;
 let result;
 let physicalReads = 0;
+let pairedHeldoutResponses;
 
 function add(kind, id, startMs, endMs, fields) {
   const row = { evidenceId: id, kind, startMs, endMs, ref: `evidence://${videoKey}/${kind}/${id}`, ...fields };
@@ -80,7 +82,10 @@ async function speech(chunks, options) {
   let next = 0;
   const workers = Number(SN_ASR_WORKERS ?? 1);
   assert.ok(Number.isInteger(workers) && workers >= 1 && workers <= 6);
-  await Promise.all(Array.from({ length: Math.min(workers, chunks.length) }, async () => {
+  if (request.name === 'pass2-v2-heldout') {
+    assert.ok(pairedHeldoutResponses && !options.initialPrompt);
+    responses.push(...pairedHeldoutResponses);
+  } else await Promise.all(Array.from({ length: Math.min(workers, chunks.length) }, async () => {
     while (next < chunks.length) {
       const i = next++;
       const row = chunks[i];
@@ -93,18 +98,21 @@ async function speech(chunks, options) {
       responses[i] = response;
     }
   }));
+  if (request.name === 'pass2-v1-heldout') pairedHeldoutResponses = responses;
   return chunks.map((row, i) => {
     const response = responses[i];
     const anchor = add('audio', `audio-${row.startMs}`, row.startMs, row.endMs, {
       contentHash: `sha256:${row.sha256}`, sourceFile: relative(dir, row.path),
       provenance: { root_source_id: root, channel: 'file_audio' },
     });
-    const utterances = response.utterances.map(({ startMs, endMs, text, words = [] }, i) => {
+    const utterances = response.utterances.map((raw, i) => {
+      const { startMs, endMs, text, words = [], rawText, correctedWords, lexiconCorrections } = options.asrPostprocess(raw);
       const start = Math.max(row.startMs, startMs);
       const end = Math.min(row.endMs, endMs);
       const fields = options.perceptionTextObserver(text);
-      const observed = { startMs: start, endMs: end, text, words, fields };
-      if (end > start) add('asr', `asr-${row.startMs}-${i}`, start, end, { text,
+      const observed = { startMs: start, endMs: end, text, words, fields,
+        ...(rawText !== undefined ? { rawText, correctedWords, lexiconCorrections, origin_verified: false, claim_confidence_delta: 0 } : {}) };
+      if (end > start) add('asr', `asr-${row.startMs}-${i}`, start, end, { text: rawText ?? text,
         provenance: { root_source_id: root, channel: 'file_audio', derived_from: [anchor.evidenceId], source_sha256: [row.sha256] } });
       return observed;
     });
@@ -174,7 +182,7 @@ function sourceSelection(start, end) {
 
 try {
   const v1 = await active();
-  await pass('pass1-v1-train', 0, plan.splitMs);
+  const training = await pass('pass1-v1-train', 0, plan.splitMs);
   console.log('Pass 1 complete. Submitting the predeclared training feedback.');
   // Distinct frame/time selections are feedback on one V3 source, never additional source roots.
   const repeats = frames.filter((frame) => frame.visualRepeat && frame.timestampMs < plan.splitMs).slice(0, 3);
@@ -208,12 +216,23 @@ try {
       corrections: [{ raw: item.simulatedRaw, corrected: item.term, scope: 'domain_lexicon' }] });
     decisions.push(row.decision);
   }
+  // This additional simulated confirmation is conditional on an exact product-name misreading
+  // in the pre-declared training subtitle cue at 121.44 s. No held-out text is read here.
+  const trainingAlias = training.report.audio.flatMap(({ utterances }) => utterances)
+    .find(({ text, startMs, endMs }) => startMs < 126080 && endMs > 121440 && /三次[闹鬧]的/.test(text));
+  assert.ok(trainingAlias, 'the training-side Sense Now alias is absent');
+  const alias = trainingAlias.text.match(/三次[闹鬧](?=的)/)[0];
+  const aliasFeedback = (await act('capture_decision', { videoKey,
+    evidenceIds: sourceSelection(trainingAlias.startMs, trainingAlias.endMs), idempotencyKey: 'train-observed-product-alias',
+    userConfirmed: true, decisionAction: 'corrected', reasonTag: 'train_observed_term_fix', contentSignature: 'term_fix',
+    corrections: [{ raw: alias, corrected: 'Sense Now', scope: 'domain_lexicon' }] })).meta;
+  decisions.push(aliasFeedback.decision);
   const utility = await act('capture_utility', { packetIds: [...hits.keys()] });
   assert.equal(Object.values(utility.retrievalHits).reduce((a, b) => a + b, 0), 50);
   assert.equal(new Set(decisions.map(({ root_source_id }) => root_source_id)).size, 1);
   assert.ok(decisions.every(({ scene_key, topic_key, person_key, activatedScopes }) => scene_key === 'slide_talk'
     && topic_key === 'sense_now' && person_key === 'narrator' && !activatedScopes.length));
-  save('feedback.json', { decisions, utility, trainingCorrections: plan.trainingCorrections,
+  save('feedback.json', { decisions, utility, trainingCorrections: plan.trainingCorrections, trainingObservedAlias: alias,
     partitions: { roots: 1, minSources: 3, minDecisions: 10, activeScopes: ['global', 'l1:v3_offscreen'] } });
   const evolved = receipt(await act('evolve_policy', { policyVersion: v1.version }));
   console.log(`Feedback committed. ${evolved.version} passed validation and synced to Core.`);
@@ -227,11 +246,11 @@ try {
   assert.equal(physicalReads, attemptsBefore);
   await assert.rejects(act('approve_proposal', { proposalId: proposal.id, userConfirmed: false }), /explicit_confirmation/);
 
-  const after = await pass('pass2-v2-heldout', plan.splitMs, plan.endMs);
   receipt(await act('rollback_policy', { policyVersion: v1.version, userConfirmed: true }));
   const before = await pass('pass2-v1-heldout', plan.splitMs, plan.endMs);
   receipt(await act('rollback_policy', { policyVersion: v2.version, userConfirmed: true }));
-  assert.ok(after.report.policyPrompt.includes('Mnemosyne'));
+  const after = await pass('pass2-v2-heldout', plan.splitMs, plan.endMs);
+  assert.equal(after.report.policyPrompt, '');
   assert.equal(before.report.policyPrompt, '');
   const item = (await act('quarantine_list')).items.find((row) => row.preview_available === 1);
   assert.ok(item);
@@ -256,13 +275,14 @@ try {
   const restored = await active();
   assert.equal(restored.sha256, v1.sha256);
   const replay = await pass('rollback-v1-heldout', plan.splitMs, plan.endMs);
-  const allRollbackOutputsByteIdentical = replay.canonical === before.canonical;
+  const rollback = compareRollback(JSON.parse(before.canonical), JSON.parse(replay.canonical));
+  save('rollback-diff.json', rollback);
   save('governance.json', { root, stages: screen, initialPolicy: v1, evolvedPolicy: v2, restoredPolicy: restored,
     validation: evolved.event.patch_diff.validation, sourceCount: 1, proposedUnapprovedAttempts: 1, unapprovedReads: 0,
     manualRuleRevived: false, recoveredPngSHA256: received[0], quarantineRescue: item.item_id,
     taintedRules: cleanup.event.reverted_rule_ids, taintedRulesRevived: 0, revokedCoreRunIds: revoked.staleRunIds,
-    rereadStatus: 403, allRollbackOutputsByteIdentical, events });
-  assert.ok(allRollbackOutputsByteIdentical, 'rollback read differs from the original held-out v1 read');
+    rereadStatus: 403, rollback, events });
+  assert.ok(rollback.passed, 'rollback strict text/artifact or timestamp gate failed');
 } finally {
   tool.closeEvolution();
   ocr.stop();

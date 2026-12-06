@@ -5,6 +5,7 @@ import { assessKnownClaims, preparePerception, queryPriming } from './cognitive-
 import { PerceptionPolicyEvolver } from './policy-evolver.js';
 import { noiseRule, ruleOnlyFields, termKey } from './policy-rules.js';
 import { createDeveloperReporter, createReadTrace, reportSections } from './developer-report.js';
+import { createAsrLexiconCorrector } from './asr-lexicon.js';
 
 const flags = { origin_verified: false, claim_confidence_delta: 0 };
 const sceneBySignature = new Map([['slide_table', 'slide_talk'], ['code_terminal', 'terminal']]);
@@ -43,8 +44,9 @@ export function createCaptureEvolution(config, developerMode) {
     const learned = Object.fromEntries(rules.filter(({ kind }) => kind === 'roi').map(({ key, value }) => [key, value]));
     prepared.roiWeights = { ...prepared.roiWeights, ...learned };
     return { ...prepared, rules, lexicon, keywords, policyVersion,
-      initialPrompt: preparePerception({ ...livePriors, entityLexicon: [...Object.values(keywords), ...livePriors.entityLexicon] },
-        partition).initialPrompt };
+      initialPrompt: config.enableAsrLexiconPrompt === true
+        ? preparePerception({ ...livePriors, entityLexicon: [...Object.values(keywords), ...livePriors.entityLexicon] }, partition).initialPrompt
+        : '' };
   }
 
   async function prime(args, sink, app, signal, trace) {
@@ -157,6 +159,22 @@ export function createCaptureEvolution(config, developerMode) {
     return ruleOnlyFields(text, context.keywords);
   }
 
+  function asrPostprocessor(context, trace) {
+    const correct = createAsrLexiconCorrector(context.lexicon);
+    return (row) => {
+      const result = correct(row);
+      for (const change of result === row ? [] : result.lexiconCorrections) {
+        if (trace) {
+          hit(trace, change.ruleId);
+          trace.appliedCorrections += 1;
+          const key = change.ruleId;
+          trace.correctionsByRule.set(key, (trace.correctionsByRule.get(key) ?? 0) + 1);
+        }
+      }
+      return result;
+    };
+  }
+
   function targetFor(sink) {
     return sink?.sinkType === 'mnemosyne-native' ? sha256(JSON.stringify([sink.url.origin, sink.agentId, sink.bankId, sink.scope])) : null;
   }
@@ -193,7 +211,7 @@ export function createCaptureEvolution(config, developerMode) {
   }
 
   return {
-    prime, assess, withDecision, flags, evaluation, observeText, operate,
+    prime, assess, withDecision, flags, evaluation, observeText, asrPostprocessor, operate,
     resolveTier0File: (path) => evolver.resolveTier0File(path),
     beginRead: (action) => createReadTrace(action, ledger.clock()),
     async finishRead(trace, result) {

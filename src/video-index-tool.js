@@ -524,7 +524,8 @@ export function createVideoIndexTool({
           if (!trace) return context;
           evaluation = captureEvolution.evaluation(context, args, trace);
           return { ...context, filterFrame: evaluation.filterFrame,
-            onText: (text) => captureEvolution.observeText(context, text, trace) };
+            onText: (text) => captureEvolution.observeText(context, text, trace),
+            asrPostprocess: captureEvolution.asrPostprocessor(context, trace) };
         } : undefined;
         const result = await captureLive(eng, args, perception, { signal, ffmpegPath, prime: priming });
         evaluation?.commit();
@@ -637,6 +638,7 @@ export function createVideoIndexTool({
             analysisPolicy: args.analysisPolicy !== undefined ? args.analysisPolicy : undefined,
             indexOptions: {
               ...(priming?.initialPrompt ? { initialPrompt: priming.initialPrompt } : {}),
+              ...(priming ? { asrPostprocess: captureEvolution.asrPostprocessor(priming, trace) } : {}),
               ...(evaluation ? { perceptionFrameFilter: evaluation.filterFrame, perceptionTextObserver: onText,
                 perceptionReadComplete: async (meta) => {
                   try {
@@ -967,6 +969,7 @@ export function createVideoIndexTool({
             capabilities: args.capabilities || {},
             speakerMerge: args.speakerMerge || null,
             ...(priming?.initialPrompt ? { initialPrompt: priming.initialPrompt } : {}),
+            ...(priming ? { asrPostprocess: captureEvolution.asrPostprocessor(priming, trace) } : {}),
           });
           return {
             text: `已启动抓播 session ${r.sessionId}（job=${r.jobId}, sourceMode=${r.sourceMode}, audioScope=${r.audioScope}）。`
@@ -1002,6 +1005,7 @@ export function createVideoIndexTool({
           confirmation: args.confirmation || null,
           retryPlan: args.retryPlan || null,
           ...(priming?.initialPrompt ? { initialPrompt: priming.initialPrompt } : {}),
+          ...(priming ? { asrPostprocess: captureEvolution.asrPostprocessor(priming, trace) } : {}),
         });
         if (r.reportOnly || r.registeredOnly) {
           return {
@@ -1038,6 +1042,7 @@ export function createVideoIndexTool({
           planHash,
           confirmation: confirmed,
           ...(priming?.initialPrompt ? { initialPrompt: priming.initialPrompt } : {}),
+          ...(priming ? { asrPostprocess: captureEvolution.asrPostprocessor(priming, trace) } : {}),
           signal,
           analysisPolicy: args.analysisPolicy !== undefined ? args.analysisPolicy : undefined,
         });

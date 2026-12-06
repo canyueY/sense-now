@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import unicodedata
 
 V3_SHA = "47bd14c3f76296a9c5634d3ecc6308d1c004c62ce313cb6dfd36fa3db4a6e891"
 SRT_SHA = "13b62180a2027266a3078a601a9bf9b2278c0b8dbdaaaf4b2fa148ca53b3baaa"
+FROZEN_PLAN_SHA = "06500667695675a788b6490884c464bc21b19c4059224bcce4b6c761f8186c14"
 SPLIT = 225500
 END = 451000
 TERMS = {"Mnemosyne": "尼莫西尼", "Sense Now": "sense no", "时间轴索引": "时间轴所引", "语音识别": "语应识别",
@@ -70,6 +72,18 @@ def freeze(args, out):
               [("video", args.video), ("srt", args.srt), ("whisperModel", args.model / "model.bin")]}
     if hashes["video"] != V3_SHA or hashes["srt"] != SRT_SHA:
         raise ValueError(f"V3 input hash mismatch: {hashes}")
+    if args.frozen_plan:
+        if hash_path(args.frozen_plan) != FROZEN_PLAN_SHA:
+            raise ValueError("unexpected frozen V3 plan")
+        plan = json.loads(args.frozen_plan.read_text(encoding="utf-8"))
+        if plan["hashes"] != hashes:
+            raise ValueError("frozen recognizer or source hashes differ")
+        frozen = out / "frozen-plan.json"
+        shutil.copyfile(args.frozen_plan, frozen)
+        plan.update(video=str(args.video), srt=str(args.srt), model=str(args.model))
+        manifest = out / "resolved-plan.json"
+        save(manifest, plan)
+        return plan, manifest
     subs = cues(args.srt)
     corrections = []
     for term, raw in TERMS.items():
@@ -205,6 +219,7 @@ def main():
     for flag in ("core", "video", "srt", "asr-python", "model", "output-dir"):
         cli.add_argument("--" + flag, type=lambda value: Path(value).resolve(), required=True)
     cli.add_argument("--asr-workers", type=int, choices=range(1, 7), default=4)
+    cli.add_argument("--frozen-plan", type=lambda value: Path(value).resolve(), required=True)
     args = cli.parse_args()
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(args.core / "service" / "src"))
@@ -223,7 +238,7 @@ def main():
         print("901 source frames decoded. Starting the isolated Core and real recognizers.", flush=True)
         with closing(Database(root / "core.sqlite")) as db:
             acceptance_exit = execute(args, out, root, db, inputs, plan_path)
-    score(plan, out)
+    paired = score(plan, out)
     plugin = Path(__file__).resolve().parents[1]
     hashes = {}
     for checkout in (plugin, args.core):
@@ -237,8 +252,8 @@ def main():
                                    "runner": str(Path(__file__).resolve()),
                                    "inputs": {"video": str(args.video), "srt": str(args.srt), "model": str(args.model),
                                               "asrPython": str(args.asr_python), "ocrPython": sys.executable}})
-    if acceptance_exit:
-        raise SystemExit(acceptance_exit)
+    if acceptance_exit or not paired["qualityPassed"]:
+        raise SystemExit(acceptance_exit or 1)
 
 
 if __name__ == "__main__":
