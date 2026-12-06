@@ -164,8 +164,12 @@ def execute(args, out, root, db, manifest, plan_path):
                 time.sleep(0.05)
             assert server.started
             clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("MNEMOSYNE_", "DSH_MEMORY_"))}
-            run(["node", str(Path(__file__).with_suffix(".mjs"))], cwd=root, timeout=3600,
-                env={**clean_env, "TEMP": str(root), "TMP": str(root), "DSH_HOME": str(root / "dsh"), "DSH_SEE_NO_WINDOW": "1",
+            node_log = out / "logs" / "step4-node.log"
+            node_log.parent.mkdir(exist_ok=True)
+            with node_log.open("wb") as log:
+                run(["node", str(Path(__file__).with_suffix(".mjs"))], cwd=root, timeout=3600,
+                    stdout=log, stderr=subprocess.STDOUT,
+                    env={**clean_env, "TEMP": str(root), "TMP": str(root), "DSH_HOME": str(root / "dsh"), "DSH_SEE_NO_WINDOW": "1",
                      "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1",
                      "DSH_WHISPER_DEVICE": "cpu", "DSH_WHISPER_COMPUTE_TYPE": "int8",
                      "SN_ACCEPT_DIR": str(root), "SN_ACCEPT_OUT": str(out), "SN_PLAN": str(plan_path), "SN_INPUTS": str(manifest),
