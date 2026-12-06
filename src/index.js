@@ -553,12 +553,17 @@ async function registerAll(ctx, config = {}) {
       ctx,
       rootDir: config.videoIndexRoot || null,
       mnemosyne: config.mnemosyne || null,
+      memorySinks: config.memorySinks || {},
+      defaultMemorySink: config.defaultMemorySink,
+      evolution: config.evolution,
+      developerMode: config.developerMode,
       perception: config.perception || {},
       ffmpegPath: process.env.DSH_FFMPEG_PATH || 'ffmpeg',
       log,
     });
     disposers.push(ctx.tools.register(defineTool(videoIndexTool)));
     disposers.push(() => { try { videoIndexTool.engine?.close?.(); } catch { /* ignore */ } });
+    disposers.push(() => videoIndexTool.closeEvolution?.());
   } catch (e) {
     log(`video_index 未注册：${e?.message ?? e}`);
   }

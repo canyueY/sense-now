@@ -7,7 +7,7 @@ function anchor(row) {
     startMs: row.startMs, endMs: row.endMs };
 }
 
-function frameBox(region, frameRegion) {
+export function frameBox(region, frameRegion) {
   const { x, y, width, height } = region;
   if (![x, y, width, height, frameRegion?.width, frameRegion?.height].every(Number.isFinite)) return null;
   const box = [Math.max(0, Math.floor(x)), Math.max(0, Math.floor(y)),

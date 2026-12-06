@@ -60,7 +60,7 @@ def collect_utterances(segments, offset_ms=0, limit_ms=float("inf")):
     return utterances
 
 
-def transcribe_with_silero(audio_path, load_model, language):
+def transcribe_with_silero(audio_path, load_model, language, **priming):
     from faster_whisper.audio import decode_audio
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -75,7 +75,7 @@ def transcribe_with_silero(audio_path, load_model, language):
         start, end = int(chunk["start"]), int(chunk["end"])
         start_ms, end_ms = round(start * 1000 / sample_rate), round(end * 1000 / sample_rate)
         spans.append({"startMs": start_ms, "endMs": end_ms})
-        segments, info = model.transcribe(audio[start:end], language=language, beam_size=1, vad_filter=False, word_timestamps=True)
+        segments, info = model.transcribe(audio[start:end], language=language, beam_size=1, vad_filter=False, word_timestamps=True, **priming)
         utterances.extend(collect_utterances(segments, start_ms, end_ms))
         language = language or info.language
     return utterances, language, {"provider": "silero", "spans": spans}
@@ -122,6 +122,8 @@ def main() -> None:
     device = os.environ.get("DSH_WHISPER_DEVICE", DEFAULT_DEVICE)
     compute_type = os.environ.get("DSH_WHISPER_COMPUTE_TYPE", DEFAULT_COMPUTE)
     language = payload.get("language") or os.environ.get("DSH_WHISPER_LANGUAGE") or None
+    prompt = payload.get("initial_prompt")
+    priming = {"initial_prompt": prompt.strip()[:384]} if isinstance(prompt, str) and prompt.strip() else {}
 
     WhisperModel = import_backend()
     real_stdout = sys.stdout
@@ -133,14 +135,14 @@ def main() -> None:
 
         vad = None
         if payload.get("vad") == "silero":
-            utterances, language, vad = transcribe_with_silero(audio_path, load_model, language)
+            utterances, language, vad = transcribe_with_silero(audio_path, load_model, language, **priming)
         else:
             model = load_model()
             try:
-                segments, info = model.transcribe(str(audio_path), language=language, beam_size=1, vad_filter=True)
+                segments, info = model.transcribe(str(audio_path), language=language, beam_size=1, vad_filter=True, **priming)
                 utterances = collect_utterances(segments)
             except Exception:  # Existing offline callers permit recognition without VAD.
-                segments, info = model.transcribe(str(audio_path), language=language, beam_size=1, vad_filter=False)
+                segments, info = model.transcribe(str(audio_path), language=language, beam_size=1, vad_filter=False, **priming)
                 utterances = collect_utterances(segments)
             language = info.language
         model_file = Path(model_id) / "model.bin"

@@ -13,7 +13,15 @@ import {
   sanitizeEvidenceIds,
 } from './video-index/evidence-package.js';
 import { TOOL_TIMEOUT_MS } from './tool-spec.js';
-import { createMnemosyneBridge } from './mnemosyne.js';
+import { buildCapturePacket, createMnemosyneBridge } from './mnemosyne.js';
+import { GenericMcpSinkAdapter } from './memory-sinks/generic-mcp.js';
+import { ExternalJsonlExportAdapter } from './memory-sinks/jsonl-export.js';
+import { captureApp, createCaptureEvolution, summarizePriming } from './evolution/capture-evolution.js';
+import { validateGroundedMultimodalPacket } from './packet-contract.js';
+const EVOLUTION_ACTIONS = new Set(['evolution_status', 'evolve_policy', 'approve_proposal', 'revert_rule', 'rollback_policy',
+  'cleanup_tainted_rules', 'quarantine_list', 'quarantine_rescue']);
+const REPORT_READS = new Set(['index', 'live_capture', 'query', 'evidence', 'zoom', 'mnemosyne_capture', 'multimodal_episodes',
+  'mnemosyne_episode_read', 'refine', 'execute_refinement', 'capture_start', 'capture_stop']);
 import { buildMultimodalEpisodes } from './video-index/multimodal-episode.js';
 import { captureLive, localRecognizers } from './live-perception.js';
 import { estimateTextTokens } from './video-index/token-gate.js';
@@ -150,7 +158,10 @@ export function videoIndexToolSpec() {
       + '- `index` — index a local file (`path`) or Bilibili URL (`url`). Same source reuses ready index unless `rebuild:true`.\n'
       + '- `query` — retrieve evidence for a question (does NOT invent the final answer).\n'
       + '- `evidence` — fetch controlled evidence refs by id / time range.\n'
-      + '- `mnemosyne_capture` — import one indexed episode through the scoped local Mnemosyne MCP; requires episodeId, userConfirmed, and idempotencyKey. Never verifies claims.\n'
+      + '- `mnemosyne_capture` — send an indexed episode or explicit evidence selection to a host-configured memory sink. Requires userConfirmed and idempotencyKey. Never verifies claims.\n'
+      + '- `capture_decision` — record explicit feedback, including revocation, for selected evidence in the local evolution ledger.\n'
+      + '- `capture_utility` — refresh absolute retrieval counters for known packet IDs through the configured sink.\n'
+      + '- `evolution_status`, `evolve_policy`, `approve_proposal`, `revert_rule`, `rollback_policy`, `cleanup_tainted_rules`, `quarantine_list`, `quarantine_rescue` — inspect or govern the local capture policy.\n'
       + '- `mnemosyne_episode_read` — read an authorized episode receipt or an explicitly indexed PNG/WAV excerpt.\n'
       + '- `multimodal_episodes` — read source-linked local episodes for one explicit capture key.\n'
       + '- `live_capture` — acquire a bounded desktop region with Windows UIA / OCR fallback and local speech recognition. Requires userConfirmed and region; durationSec 1..15. captureAudio:true records system mix. captureMic:true additionally requires micConfirmed:true and records a separate microphone track. Writes the local index only.\n'
@@ -174,7 +185,7 @@ export function videoIndexToolSpec() {
     parameters: {
       action: {
         type: 'string',
-        description: 'index | query | evidence | live_capture | multimodal_episodes | mnemosyne_capture | mnemosyne_episode_read | zoom | status | list | remove | cleanup | job_status | job_cancel | job_resume | capture_start | capture_stop | refine | execute_refinement | identity_resolve | identity_list | identity_detail | identity_confirm | identity_deny | identity_rename | identity_link | identity_unlink | identity_merge | identity_split | identity_undo',
+        description: 'index | query | evidence | live_capture | multimodal_episodes | mnemosyne_capture | capture_decision | capture_utility | mnemosyne_episode_read | zoom | status | list | remove | cleanup | job_status | job_cancel | job_resume | capture_start | capture_stop | refine | execute_refinement | identity_resolve | identity_list | identity_detail | identity_confirm | identity_deny | identity_rename | identity_link | identity_unlink | identity_merge | identity_split | identity_undo',
       },
       planHash: {
         type: 'string',
@@ -194,6 +205,30 @@ export function videoIndexToolSpec() {
       anchorIndex: { type: 'integer', description: 'Zero-based OCR region or ASR segment index' },
       episodeId: { type: 'string', description: 'Explicit episode ID returned by multimodal_episodes' },
       idempotencyKey: { type: 'string', description: 'Required with mnemosyne_capture; reuse only for exactly the same input' },
+      memorySink: { type: 'string', enum: ['mnemosyne-native', 'generic-mcp', 'jsonl-export'],
+        description: 'Host-configured destination for mnemosyne_capture. Defaults to the host memory sink or Mnemosyne.' },
+      topicHint: { type: 'string', description: 'Topic for pre-read cognitive priming' },
+      priorKeywords: { type: 'array', items: { type: 'string' }, description: 'Optional prior search keywords' },
+      appOrChannel: { type: 'string', description: 'Coarse app/channel partition hint' },
+      sceneKey: { type: 'string', description: 'Scene partition hint' },
+      topicKey: { type: 'string', description: 'Topic partition hint' },
+      personKey: { type: 'string', description: 'Speaker partition hint' },
+      decisionId: { type: 'string', description: 'Stable ID for this explicit decision; retries reuse the same value' },
+      decisionAction: { type: 'string', enum: ['confirmed', 'optional_saved', 'skipped', 'corrected', 'revoked'] },
+      decidedAt: { type: 'string', description: 'Timestamp of the user decision, when available' },
+      reasonTag: { type: 'string', description: 'Reason for the explicit decision' },
+      contentSignature: { type: 'string', description: 'Stable local content pattern, e.g. credits_scroll' },
+      roiBucket: { type: 'string', description: 'Normalized region bucket for the local decision' },
+      corrections: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
+        raw: { type: 'string' }, corrected: { type: 'string' }, scope: { type: 'string' },
+      } } },
+      reviewedConflict: { type: 'boolean', description: 'Set only after human review explicitly authorizes saving a conflict candidate' },
+      packetIds: { type: 'array', items: { type: 'string' }, description: 'Packet IDs for an explicit utility refresh' },
+      policyVersion: { type: 'string', description: 'Policy revision precondition or explicit rollback target' },
+      proposalId: { type: 'string', description: 'Tier-0 proposal ID from evolution_status' },
+      ruleId: { type: 'string', description: 'Rule ID for explicit retraction' },
+      quarantineItemId: { type: 'string', description: 'Item ID for explicit Quarantine recovery' },
+      useTier0: { type: 'boolean', description: 'Require a previously approved Tier-0 admission for this local file read' },
       expectedIndexVersion: { type: 'string', description: 'Optional index revision precondition for mnemosyne_capture' },
       requestId: { type: 'string', description: 'Optional request correlation id' },
       durationSec: { type: 'integer', description: 'live_capture only: 1..15 seconds, default 4' },
@@ -382,9 +417,16 @@ export function createVideoIndexTool({
   log = () => {},
   adapters = {},
   mnemosyne = null,
+  memorySinks = {},
+  defaultMemorySink = 'mnemosyne-native',
+  evolution = null,
+  developerMode = null,
   perception = {},
 } = {}) {
   const memoryBridge = createMnemosyneBridge(mnemosyne);
+  const sinks = new Map([['mnemosyne-native', memoryBridge]]);
+  if (memorySinks['generic-mcp']) sinks.set('generic-mcp', new GenericMcpSinkAdapter(memorySinks['generic-mcp']));
+  if (memorySinks['jsonl-export']) sinks.set('jsonl-export', new ExternalJsonlExportAdapter(memorySinks['jsonl-export']));
   const resolvedRoot = rootDir || videoIndexRoot();
   const eng = engine || createVideoIndexEngine({
     rootDir: resolvedRoot,
@@ -392,6 +434,29 @@ export function createVideoIndexTool({
     adapters: { ...localRecognizers(perception), ...adapters },
     log,
   });
+  const captureEvolution = createCaptureEvolution(evolution, developerMode);
+  let activeCalls = 0;
+  let backgroundReads = 0;
+  let lastActivity = Date.now();
+  let idleWork;
+  let closing = false;
+  let evolutionClosed = false;
+  const closeIfIdle = () => {
+    if (closing && !evolutionClosed && !idleWork && activeCalls === 0 && backgroundReads === 0) {
+      evolutionClosed = true;
+      captureEvolution?.close();
+    }
+  };
+  const idleMs = evolution?.idleEvolutionMs;
+  const idle = captureEvolution && Number.isSafeInteger(idleMs) && idleMs >= 1000 ? setInterval(() => {
+    if (activeCalls || backgroundReads || idleWork || Date.now() - lastActivity < idleMs) return;
+    idleWork = captureEvolution.operate('evolve_policy', {}, sinks.get(defaultMemorySink))
+      .catch((error) => log(`policy evolution failed: ${error.message}`)).finally(() => {
+        idleWork = null;
+        closeIfIdle();
+      });
+  }, idleMs) : null;
+  idle?.unref();
 
   async function loadPngForUnit(videoKey, unit) {
     const view = eng.loadQueryableIndex(videoKey);
@@ -410,14 +475,59 @@ export function createVideoIndexTool({
   const toolObj = {
     ...videoIndexToolSpec(),
     async execute(args = {}, run = {}) {
-      return toLosslessJson(await toolObj.route(args, run));
+      const action = String(args.action ?? '').toLowerCase();
+      const trace = captureEvolution && REPORT_READS.has(action) ? captureEvolution.beginRead(action) : null;
+      activeCalls += 1;
+      let result;
+      try {
+        result = await toolObj.route(args, run, trace);
+        if (trace && !trace.deferred) {
+          const report = await captureEvolution.finishRead(trace, result);
+          if (report) result.meta = { ...result.meta, developerReport: report };
+        }
+        return toLosslessJson(result);
+      } catch (error) {
+        if (trace && !result && !trace.deferred) {
+          trace.failed = true;
+          await captureEvolution.finishRead(trace, null).catch((reportError) => log(`developer report failed: ${reportError.message}`));
+        }
+        throw error;
+      } finally {
+        activeCalls -= 1;
+        lastActivity = Date.now();
+        closeIfIdle();
+      }
     },
-    async route(args = {}, run = {}) {
+    async route(args = {}, run = {}, trace = null) {
       const action = String(args.action || '').toLowerCase();
       const signal = run?.signal ?? null;
+      const sinkType = args.memorySink ?? defaultMemorySink;
+      const sink = sinks.get(sinkType);
+      const prime = (app) => captureEvolution?.prime(args, sink, app, signal, trace);
+
+      if (EVOLUTION_ACTIONS.has(action)) {
+        if (!captureEvolution) return { text: '本地感知账本尚未配置。', meta: { ok: false, reason: 'evolution_unconfigured' } };
+        const { preview, ...result } = await captureEvolution.operate(action, args, sink, signal);
+        let images;
+        const attachments = serviceOf(ctx, 'attachments');
+        if (preview && attachments?.saveImage) {
+          images = [await attachments.saveImage({ mediaType: 'image/png', data: preview })];
+        }
+        return toolResult({ text: action === 'quarantine_rescue' ? '已恢复隔离项并记录反例。' : '已处理本地感知策略。',
+          meta: result, images });
+      }
 
       if (action === 'live_capture') {
-        const result = await captureLive(eng, args, perception, { signal, ffmpegPath });
+        let evaluation;
+        const priming = captureEvolution ? async () => {
+          const context = await prime('desktop');
+          if (!trace) return context;
+          evaluation = captureEvolution.evaluation(context, args, trace);
+          return { ...context, filterFrame: evaluation.filterFrame,
+            onText: (text) => captureEvolution.observeText(context, text, trace) };
+        } : undefined;
+        const result = await captureLive(eng, args, perception, { signal, ffmpegPath, prime: priming });
+        evaluation?.commit();
         return { text: result.ok ? '实时材料与识别结果已写入本地索引。' : '实时材料部分可用，识别缺口见 capabilities 和 errors。', meta: result };
       }
 
@@ -433,9 +543,54 @@ export function createVideoIndexTool({
       }
 
       if (action === 'mnemosyne_capture') {
-        if (!memoryBridge) return { text: 'Mnemosyne bridge unavailable: explicit host target and agent credentials required.', meta: { ok: false, saved: false, reason: 'mnemosyne_unconfigured' } };
-        const receipt = await memoryBridge.capture(eng, args, { signal });
-        return { text: `已写入 Mnemosyne 未验证感知材料：${receipt.run_id}；未激活知识。`, meta: receipt };
+        if (!sink) return { text: '所选记忆适配器需要宿主预先配置。', meta: { ok: false, saved: false,
+          reason: sinkType === 'mnemosyne-native' ? 'mnemosyne_unconfigured' : 'memory_sink_unconfigured' } };
+        let packet = await buildCapturePacket(eng, args, { signal });
+        let priming;
+        let review;
+        let ruleOnlyFields = [];
+        if (captureEvolution) {
+          const decision = args.decisionAction ?? 'confirmed';
+          if (!['confirmed', 'optional_saved'].includes(decision)) throw new Error('capture_feedback_requires_capture_decision');
+          packet = validateGroundedMultimodalPacket(captureEvolution.withDecision(packet, args, decision));
+          if (captureEvolution.isRevoked(packet.root_source_id)) {
+            return { text: '本地账本已记录该来源撤权。', meta: { saved: false, reason: 'source_revoked', ...captureEvolution.flags } };
+          }
+          priming = await prime(captureApp(packet));
+          review = captureEvolution.assess(packet, sink, priming);
+          if (trace) {
+            trace.raw = 1;
+            ruleOnlyFields = packet.modalities.flatMap(({ text }) => captureEvolution.observeText(priming, text, trace));
+          }
+          if (review && (review.code === 'REDUNDANT_WITH_KNOWN' || args.reviewedConflict !== true)) {
+            if (trace) trace.dropped[review.code] = 1;
+            return { text: review.code === 'REDUNDANT_WITH_KNOWN' ? '与已验证认知重复，已记入本地审计。'
+              : '发现冲突候选，等待人工裁决。', meta: { saved: false, packet_id: packet.packet_id, review, ...captureEvolution.flags } };
+          }
+          captureEvolution.validateDecision(packet, args, sink, priming, decision);
+        }
+        const receipt = await sink.emitPacket(packet, { userConfirmed: args.userConfirmed, signal });
+        if (trace) trace.admitted = Number(receipt.saved === true);
+        const decision = captureEvolution && receipt.saved === true
+          ? captureEvolution.record(packet, args, sink, priming, packet.user_decision.action) : null;
+        return { text: `已提交未验证感知材料（${receipt.sinkType}）。`,
+          meta: { ...receipt, ...(decision ? { decision, ...captureEvolution.flags } : {}), ...(review ? { review } : {}),
+            ...(ruleOnlyFields.length ? { ruleOnlyFields } : {}) } };
+      }
+
+      if (action === 'capture_decision' || action === 'capture_utility') {
+        if (!captureEvolution) return { text: '本地感知账本尚未配置。', meta: { ok: false, reason: 'evolution_unconfigured' } };
+        if (action === 'capture_utility') {
+          if (!sink) return { text: '所选记忆适配器尚未配置。', meta: { ok: false, reason: 'memory_sink_unconfigured' } };
+          const result = await captureEvolution.refreshUtilityHits(sink, args.packetIds, signal);
+          return { text: '已读取可用的检索效用计数。', meta: result };
+        }
+        const target = sink ?? { sinkType: 'standalone' };
+        const packet = validateGroundedMultimodalPacket(captureEvolution.withDecision(
+          await buildCapturePacket(eng, args, { signal }), args, args.decisionAction));
+        const priming = await prime(captureApp(packet));
+        const decision = captureEvolution.record(packet, args, target, priming, packet.user_decision.action);
+        return { text: '已记录本地感知决策。', meta: { decision, ...captureEvolution.flags } };
       }
 
       if (action === 'mnemosyne_episode_read') {
@@ -453,26 +608,46 @@ export function createVideoIndexTool({
 
       if (action === 'index') {
         const kind = String(args.source || (args.url ? 'bilibili' : 'file')).toLowerCase();
+        const tier0Path = args.useTier0 && kind === 'file' ? captureEvolution?.resolveTier0File(args.path) : null;
+        if (args.useTier0 === true && !tier0Path) {
+          return { text: '该文件缺少有效的 Tier-0 批准。', meta: { ok: false, reason: 'tier0_approval_required' } };
+        }
+        if (trace && tier0Path) trace.tier0ReadAuthorized = true;
         const source = kind === 'bilibili'
           ? { kind: 'bilibili', url: args.url, partId: args.partId || 'p1' }
-          : { kind: 'file', path: args.path };
+          : { kind: 'file', path: tier0Path ?? args.path };
         const execution = String(args.execution || 'auto').toLowerCase();
         const durationMs = Number(args.durationMs);
         const caps = args.capabilities && typeof args.capabilities === 'object'
           ? args.capabilities
           : {};
         try {
+          const priming = await prime(kind);
+          const evaluation = priming && trace ? captureEvolution.evaluation(priming, args, trace) : null;
+          const onText = priming && trace ? (text) => captureEvolution.observeText(priming, text, trace) : undefined;
           const r = await eng.indexAdaptive({
             source,
             execution,
             durationMs: Number.isFinite(durationMs) ? durationMs : null,
             capabilities: caps,
-            videoKey: args.videoKey || null,
-            mediaPath: kind === 'file' ? args.path : null,
+            videoKey: tier0Path ? null : args.videoKey || null,
+            mediaPath: kind === 'file' ? source.path : null,
             signal,
             speakerMerge: caps.speakerMerge || null,
             analysisPolicy: args.analysisPolicy !== undefined ? args.analysisPolicy : undefined,
             indexOptions: {
+              ...(priming?.initialPrompt ? { initialPrompt: priming.initialPrompt } : {}),
+              ...(evaluation ? { perceptionFrameFilter: evaluation.filterFrame, perceptionTextObserver: onText,
+                perceptionReadComplete: async (meta) => {
+                  try {
+                    if (meta.state === 'ready' || meta.state === 'degraded') evaluation.commit();
+                    trace.failed = !['ready', 'degraded'].includes(meta.state);
+                    await captureEvolution.finishRead(trace, { meta });
+                  } finally {
+                    if (trace.deferred) backgroundReads -= 1;
+                    closeIfIdle();
+                  }
+                } } : {}),
               profile: args.profile || 'auto',
               rebuild: args.rebuild === true,
               skipStoryboard: args.skipStoryboard === true,
@@ -488,12 +663,17 @@ export function createVideoIndexTool({
             },
           });
           if (r.background) {
+            if (trace && evaluation) {
+              trace.deferred = true;
+              backgroundReads += 1;
+            }
             return {
               text: `已提交后台索引 job ${r.jobId}（videoKey=${r.videoKey || 'pending'}, durationMs=${r.durationMs}）。`
                 + '用 job_status 查询进度；工具取消不会杀掉该 job，除非 job_cancel。',
-              meta: toLosslessJson(sanitizeJobMeta(r)),
+              meta: { ...toLosslessJson(sanitizeJobMeta(r)), ...(priming ? { priming: summarizePriming(priming) } : {}) },
             };
           }
+          if (r.ok !== false) evaluation?.commit();
           const tips = [];
           if (kind === 'bilibili' && args.cacheMedia !== true && r.manifest?.capabilities?.storyboard === 'unavailable') {
             tips.push('Bilibili Storyboard 需要显式 cacheMedia:true（会经 yt-dlp 缓存媒体）。');
@@ -503,7 +683,7 @@ export function createVideoIndexTool({
               ? `已复用索引 ${r.videoKey}（status=${r.manifest?.status}）。`
               : `已建立索引 ${r.videoKey}（status=${r.manifest?.status || r.state}）。后续 query 不会重新解码整部视频。`)
               + (tips.length ? `\n${tips.join('\n')}` : ''),
-            meta: toLosslessJson(sanitizeJobMeta(r)),
+            meta: { ...toLosslessJson(sanitizeJobMeta(r)), ...(priming ? { priming: summarizePriming(priming) } : {}) },
           };
         } catch (e) {
           return {
@@ -529,6 +709,7 @@ export function createVideoIndexTool({
           budget: args.budget || {},
           signal,
         });
+        if (trace) trace.raw = trace.admitted = (r.visualEvidence?.length ?? 0) + (r.context?.utterances?.length ?? 0);
         const images = [];
         if (r.visualEvidence?.length && ctx) {
           const svc = serviceOf(ctx, 'attachments');
@@ -776,6 +957,7 @@ export function createVideoIndexTool({
 
       if (action === 'capture_start') {
         try {
+          const priming = await prime('desktop');
           const r = await eng.captureStart({
             url: args.url || null,
             region: args.region || null,
@@ -784,6 +966,7 @@ export function createVideoIndexTool({
             sourceMode: args.sourceMode || null,
             capabilities: args.capabilities || {},
             speakerMerge: args.speakerMerge || null,
+            ...(priming?.initialPrompt ? { initialPrompt: priming.initialPrompt } : {}),
           });
           return {
             text: `已启动抓播 session ${r.sessionId}（job=${r.jobId}, sourceMode=${r.sourceMode}, audioScope=${r.audioScope}）。`
@@ -809,6 +992,7 @@ export function createVideoIndexTool({
       }
 
       if (action === 'refine') {
+        const priming = await prime(args.url ? 'bilibili' : 'file');
         const r = await eng.refine({
           videoKey: args.videoKey,
           url: args.url || null,
@@ -817,6 +1001,7 @@ export function createVideoIndexTool({
           analysisPolicy: args.analysisPolicy !== undefined ? args.analysisPolicy : undefined,
           confirmation: args.confirmation || null,
           retryPlan: args.retryPlan || null,
+          ...(priming?.initialPrompt ? { initialPrompt: priming.initialPrompt } : {}),
         });
         if (r.reportOnly || r.registeredOnly) {
           return {
@@ -847,10 +1032,12 @@ export function createVideoIndexTool({
         const confirmed = args.confirmation === true
           || args.confirmation?.planHash === planHash
           || args.confirmed === true;
+        const priming = confirmed ? await prime('file') : null;
         const r = await eng.executeRefinement({
           videoKey: args.videoKey,
           planHash,
           confirmation: confirmed,
+          ...(priming?.initialPrompt ? { initialPrompt: priming.initialPrompt } : {}),
           signal,
           analysisPolicy: args.analysisPolicy !== undefined ? args.analysisPolicy : undefined,
         });
@@ -939,6 +1126,12 @@ export function createVideoIndexTool({
       };
     },
     engine: eng,
+    closeEvolution: () => {
+      if (closing) return;
+      closing = true;
+      clearInterval(idle);
+      closeIfIdle();
+    },
   };
 
   return toolObj;

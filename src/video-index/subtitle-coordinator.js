@@ -284,6 +284,7 @@ export async function resolveChunkSubtitles({
   signal,
   ocr = null,
   asr = null,
+  initialPrompt,
   extractAudio = null,
   audioPath = null,
   ffmpegPath = 'ffmpeg',
@@ -405,6 +406,7 @@ export async function resolveChunkSubtitles({
       if (wav) {
         const asrOut = await asr.analyze({
           videoKey, audioPath: wav, offsetMs: startMs, chunkId,
+          ...(initialPrompt ? { initialPrompt } : {}),
         }, { signal });
         if (asrOut.ok) {
           asrCap = 'ready';

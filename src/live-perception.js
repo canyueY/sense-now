@@ -24,14 +24,18 @@ const OCR_BUDGET_MS = 120000;
 
 // Compare with the last retained RGB frame. A change in one tile can matter
 // even when it covers only a small part of the selected desktop region.
-function hasVisualChange(before, after, { width, height }) {
+function hasVisualChange(before, after, { width, height }, roiWeights) {
   const tileSize = 32;
   for (let y = 0; y < height; y += tileSize) {
     for (let x = 0; x < width; x += tileSize) {
       const right = Math.min(x + tileSize, width);
       const bottom = Math.min(y + tileSize, height);
       const area = (right - x) * (bottom - y);
-      const threshold = Math.min(area, Math.max(8, Math.ceil(area * 0.05)));
+      const vertical = ['top', 'center', 'bottom'][Math.min(2, Math.floor((y + bottom) * 1.5 / height))];
+      const horizontal = ['left', 'main', 'right'][Math.min(2, Math.floor((x + right) * 1.5 / width))];
+      const weight = roiWeights?.[`${vertical}_${horizontal}`] ?? (horizontal === 'main' ? roiWeights?.[`${vertical}_center`] : null);
+      const sensitivity = Number.isFinite(weight) ? Math.min(2, Math.max(0.5, weight)) : 1;
+      const threshold = Math.min(area, Math.max(8, Math.ceil(area * 0.05 / sensitivity)));
       let changed = 0;
       for (let row = y; row < bottom; row += 1) {
         const end = (row * width + right) * 3;
@@ -57,7 +61,7 @@ export function localRecognizers(config = {}) {
   return result;
 }
 
-async function indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir, asr, signal, evidence, utterances }) {
+async function indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir, asr, signal, evidence, utterances, initialPrompt }) {
   const { channel, recording } = track;
   const segment = recording?.segments?.[0];
   if (!recording?.ok || !recording.flushed || !segment || !/^seg_\d{5}\.wav$/.test(segment.file)
@@ -86,7 +90,7 @@ async function indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir
       timestamp_basis: 'WAV sample offsets anchored to recorder wallStart; no video-player mapping' } });
   evidence.push(audio);
 
-  const result = await asr.analyze({ audioPath, videoKey, vad: 'silero', offsetMs: startMs }, { signal });
+  const result = await asr.analyze({ audioPath, videoKey, vad: 'silero', offsetMs: startMs, initialPrompt }, { signal });
   const sha256 = audio.contentHash.slice(7);
   const spans = result.vad?.spans;
   const validSpans = result.vad?.provider === 'silero' && Array.isArray(spans) && spans.every((span, index) =>
@@ -116,7 +120,7 @@ async function indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir
 }
 
 export async function captureLive(engine, args, config = {}, {
-  signal, ffmpegPath = 'ffmpeg', frameSource, recognizers, uiaSessionFactory, recorderFactory = createLoopbackRecorderAdapter,
+  signal, ffmpegPath = 'ffmpeg', frameSource, recognizers, uiaSessionFactory, recorderFactory = createLoopbackRecorderAdapter, prime,
 } = {}) {
   if (args.userConfirmed !== true) throw new Error('live_capture_authorization_required');
   const region = validateManualRegion(args.region);
@@ -126,6 +130,8 @@ export async function captureLive(engine, args, config = {}, {
   if (args.captureAudio !== undefined && typeof args.captureAudio !== 'boolean') throw new Error('invalid_capture_audio');
   if (args.captureMic !== undefined && typeof args.captureMic !== 'boolean') throw new Error('invalid_capture_mic');
   if (args.captureMic && args.micConfirmed !== true) throw new Error('live_mic_authorization_required');
+  if (signal?.aborted) throw new Error('live_capture_cancelled');
+  const priming = await prime?.();
   if (signal?.aborted) throw new Error('live_capture_cancelled');
   const videoKey = `capture:${randomUUID()}`;
   const root_source_id = `sense-now:${videoKey}`;
@@ -180,7 +186,7 @@ export async function captureLive(engine, args, config = {}, {
       if (frames.length >= MAX_KEYFRAMES || frame.buf.length !== region.width * region.height * 3) return;
       const previous = frames.at(-1);
       const foregroundHwnd = frame.foregroundHwnd ?? null;
-      if (previous && previous.foregroundHwnd === foregroundHwnd && !hasVisualChange(previous.buf, frame.buf, region)) return;
+      if (previous && previous.foregroundHwnd === foregroundHwnd && !hasVisualChange(previous.buf, frame.buf, region, priming?.roiWeights)) return;
       const capturedAt = frame.capturedAt ?? Date.now();
       const timestampMs = Math.max(frame.capturedAt == null ? Math.round(performance.now() - start)
         : capturedAt - Date.parse(startedAt), (previous?.timestampMs ?? -1) + 1);
@@ -224,11 +230,14 @@ export async function captureLive(engine, args, config = {}, {
     const ocrErrors = new Set();
     let ocrCompleted = 0;
     let ocrAttempts = 0;
+    let admittedFrames = 0;
     const textChannels = { uia: 0, ocr: 0 };
     const uiaStatuses = {};
     for (const [index, frame] of frames.entries()) {
       if (signal?.aborted) throw new Error('live_capture_cancelled');
       const png = encodePng(frame.buf, region.width, region.height);
+      if (priming?.filterFrame?.({ videoKey, timestampMs: frame.timestampMs, sourceKind: 'live_capture', reason: 'adaptive_tile', png })) continue;
+      admittedFrames += 1;
       const ev = makeEvidence({ videoKey, kind: 'frame', startMs: frame.timestampMs, endMs: frame.timestampMs,
         buf: png, provenance: { adapter: 'screen-frame-source', version: '1', engine: frame.captureStart === null ? 'gdigrab' : 'witnessed-rgb',
           foregroundHwnd: frame.foregroundHwnd, captureStart: frame.captureStart, capturedAt: frame.capturedAt,
@@ -288,7 +297,7 @@ export async function captureLive(engine, args, config = {}, {
       }
     }
     if (ocrCompleted && !textChannels.uia && !textChannels.ocr) ocrErrors.add('ocr_no_text');
-    capabilities.uia = !uiaSession ? 'disabled' : textChannels.uia === frames.length ? 'ready'
+    capabilities.uia = !uiaSession ? 'disabled' : textChannels.uia === admittedFrames ? 'ready'
       : textChannels.uia ? 'degraded' : 'unavailable';
     if (ocrAttempts) capabilities.ocr = !ocrCompleted && !ocrErrors.has('ocr_receipt_missing') && !ocrErrors.has('ocr_capture_budget')
       ? 'unavailable' : ocrErrors.size ? 'degraded' : 'ready';
@@ -297,7 +306,8 @@ export async function captureLive(engine, args, config = {}, {
     for (const track of tracks) {
       if (signal?.aborted) throw new Error('live_capture_cancelled');
       const result = capabilities[track.capability] === 'unavailable' ? { capture: 'unavailable', asr: 'unavailable' }
-        : await indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir, asr: providers.asr, signal, evidence, utterances });
+        : await indexAudioTrack(track, { videoKey, root_source_id, startedAt, dir, asr: providers.asr, signal, evidence, utterances,
+          initialPrompt: priming?.initialPrompt });
       capabilities[track.capability] = result.capture;
       audioResults[track.channel] = result;
       if (result.error) errors.push(result.error);
@@ -308,6 +318,7 @@ export async function captureLive(engine, args, config = {}, {
         : states.has('unavailable') || states.has('degraded') ? 'degraded' : 'ready';
     }
     if (signal?.aborted) throw new Error('live_capture_cancelled');
+    const policyFields = priming?.onText ? utterances.flatMap(({ text }) => priming.onText(text)) : [];
     const manifest = createBuildingManifest({ videoKey, source: { kind: 'capture' }, indexVersion });
     manifest.status = errors.length ? 'degraded' : 'ready';
     manifest.capabilities = { ...manifest.capabilities, storyboard: 'ready', ...capabilities };
@@ -318,11 +329,13 @@ export async function captureLive(engine, args, config = {}, {
       capture: { startedAt, endedAt: new Date().toISOString(), durationSec, region, capabilities, errors,
         audioScope, audioChannels, audioResults, textChannels, uiaStatuses, root_source_id,
         frame_sampling: 'adaptive_tile_rgb_difference', frame_sample_fps: FRAME_FPS,
-        frames_sampled: handle.frameCount, frames_retained: frames.length } } });
+        frames_sampled: handle.frameCount, frames_retained: admittedFrames,
+        ...(policyFields.length ? { rule_only_fields: policyFields } : {}) } } });
     return { ok: !errors.length, videoKey, indexVersion, capabilities, errors, evidenceIds: evidence.map((e) => e.evidenceId),
       episodeIds: episodes.map((episode) => episode.episodeId),
       conflictCount: episodes.reduce((total, episode) => total + episode.conflicts.length, 0),
-      savedToMnemosyne: false, sourceMode: 'desktop_capture', audioScope, audioChannels, audioResults, textChannels, uiaStatuses };
+      savedToMnemosyne: false, sourceMode: 'desktop_capture', audioScope, audioChannels, audioResults, textChannels, uiaStatuses,
+      ...(policyFields.length ? { ruleOnlyFields: policyFields } : {}) };
   } catch (error) {
     await stop();
     store.abortStaging(videoKey);

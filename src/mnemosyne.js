@@ -1,8 +1,11 @@
 /** Explicit, bounded SenseNow -> Core bridge. No default Bank or admin token. */
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative } from 'node:path';
-import { buildMultimodalEpisodes } from './video-index/multimodal-episode.js';
+import { buildGroundedMultimodalPacket, sha256 } from './packet-contract.js';
+import { MnemosyneNativeAdapter } from './memory-sinks/mnemosyne-native.js';
+import { contentHash, videoKeyOf } from './video-index/ids.js';
+import { buildMultimodalEpisodes, frameBox } from './video-index/multimodal-episode.js';
 
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 
@@ -69,7 +72,7 @@ export function buildCapture(engine, args, target, episode = null) {
       : { claim: args.mnemosyneClaim || null }), evidence };
 }
 
-export function buildEpisodeCapture(engine, args, target) {
+function episodeCapture(engine, args, target) {
   if (args.userConfirmed !== true) throw new Error('capture_authorization_required');
   if (args.mnemosyneClaim) throw new Error('claim_proposal_requires_governed_workflow');
   if (!/^[a-f0-9]{64}$/.test(args.episodeId ?? '')) throw new Error('explicit_episode_required');
@@ -82,59 +85,100 @@ export function buildEpisodeCapture(engine, args, target) {
   const required = [...episode.frames.map((row) => row.evidenceId),
     ...episode.screen.map((row) => row.evidenceId),
     ...episode.audio.flatMap((row) => [row.source.evidenceId, row.evidenceId])];
-  return buildCapture(engine, { ...args, evidenceIds: [...new Set(required)], startMs: undefined, endMs: undefined,
+  const body = buildCapture(engine, { ...args, evidenceIds: [...new Set(required)], startMs: undefined, endMs: undefined,
     expectedIndexVersion: manifest.indexVersion }, target, episode);
+  return { body, metadata, episode };
+}
+
+export function buildEpisodeCapture(engine, args, target) {
+  return episodeCapture(engine, args, target).body;
+}
+
+async function mediaHash(metadata, videoKey, signal) {
+  if (!videoKey.startsWith('file:') || !metadata?.path) return null;
+  const { path, size, mtimeMs, fingerprint } = metadata;
+  if (videoKeyOf({ kind: 'file', path }) !== videoKey || fingerprint !== contentHash(`${path}|${size}|${mtimeMs}`)) return null;
+  const before = statSync(path);
+  if (!before.isFile() || before.size !== size || before.mtimeMs !== mtimeMs) throw new Error('capture_media_changed');
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path, { signal: signal ?? undefined })) hash.update(chunk);
+  const after = statSync(path);
+  if (after.ino !== before.ino || after.size !== size || after.mtimeMs !== mtimeMs) throw new Error('capture_media_changed');
+  return hash.digest('hex');
+}
+
+function captureModalities(body, episode) {
+  const anchorById = new Map(body.evidence.map((item) => [item.id, item]));
+  return body.evidence.flatMap((item) => {
+    const p = item.provenance;
+    const evidence_id = item.id;
+    if (item.kind === 'frame') return [{ evidence_id, modality: 'frame', frame_pts_ms: item.start_ms, artifact_sha256: item.sha256 }];
+    if (item.kind === 'ocr' || item.kind === 'uia') {
+      const screen = episode?.screen.find((row) => row.evidenceId === evidence_id);
+      const anchor = anchorById.get(p.paired_frame_id ?? p.derived_from?.[0]);
+      const regions = Array.isArray(p.regions) ? p.regions.filter((region) => typeof region?.text === 'string' && region.text.trim()) : [];
+      const parts = screen?.parts ?? (regions.length
+        ? regions.map((region) => ({ text: region.text, bbox: frameBox(region, anchor?.provenance?.region) }))
+        : [{ text: item.text, bbox: p.bbox }]);
+      return parts.map((part) => ({ evidence_id, modality: 'frame_text', channel: item.kind,
+        text: part.text, bbox: part.bbox ?? null, frame_pts_ms: item.start_ms,
+        artifact_sha256: anchor?.sha256 ?? null, extraction_status: 'COMPLETED' }));
+    }
+    if (item.kind === 'asr') {
+      const segments = episode?.audio.filter((row) => row.evidenceId === evidence_id);
+      return (segments?.length ? segments : [{ text: item.text, startMs: item.start_ms, endMs: item.end_ms, channel: p.channel }])
+        .map((row) => ({ evidence_id, modality: 'speech_asr', channel: row.channel ?? null, text: row.text,
+          t_start_ms: row.startMs, t_end_ms: row.endMs,
+          artifact_sha256: anchorById.get(row.source?.evidenceId ?? p.derived_from?.[0])?.sha256 ?? null }));
+    }
+    return [{ evidence_id, modality: item.kind, channel: item.kind === 'audio' ? p.channel ?? null : null,
+      text: item.text ?? null, t_start_ms: item.start_ms, t_end_ms: item.end_ms, artifact_sha256: item.sha256 }];
+  });
+}
+
+export async function buildCapturePacket(engine, args, { signal } = {}) {
+  if (args.mnemosyneClaim) throw new Error('claim_proposal_requires_governed_workflow');
+  const target = {};
+  const { body, metadata, episode } = args.episodeId ? episodeCapture(engine, args, target) : {
+    body: buildCapture(engine, args, target),
+    metadata: engine.loadQueryableIndex(args.videoKey, { startMs: args.startMs, endMs: args.endMs }).index?.metadata,
+  };
+  const root = `sense-now:${body.video_key}`;
+  if (body.evidence.some((item) => item.provenance.root_source_id != null && item.provenance.root_source_id !== root)) {
+    throw new Error('capture_source_root_mismatch');
+  }
+  const anchors = body.evidence.filter((item) => item.kind === 'frame' || item.kind === 'audio');
+  const anchorHashes = new Map(anchors.map((item) => [item.id, item.sha256]));
+  const anchorsVerified = anchors.length > 0
+    && anchors.every((item) => item.index_content_hash === `sha256:${item.sha256}`)
+    && body.evidence.every(({ kind, provenance: p }) => {
+      if (kind === 'uia') return anchorHashes.has(p.paired_frame_id) && anchorHashes.get(p.paired_frame_id) === p.paired_frame_sha256;
+      if (kind !== 'ocr' && kind !== 'asr') return true;
+      return Array.isArray(p.derived_from) && p.derived_from.length > 0
+        && p.derived_from.every((id, i) => anchorHashes.has(id) && anchorHashes.get(id) === p.source_sha256?.[i]);
+    });
+  const episodeId = episode?.episodeId ?? sha256(JSON.stringify([root, body.index_version,
+    body.evidence.map((row) => row.id).sort()]));
+  const sourceKind = metadata?.capture ? 'live_capture' : body.video_key.startsWith('capture:') ? 'desktop_window' : 'video_file';
+  return buildGroundedMultimodalPacket({
+    packet_id: `pkt_${sha256(JSON.stringify([root, episodeId, body.index_version, body.idempotency_key]))}`,
+    root_source_id: root,
+    episode_id: episodeId,
+    source_context: { source_kind: sourceKind, app_or_channel: metadata?.capture?.app ?? metadata?.owner ?? null,
+      window_or_video_title: metadata?.title ?? null, media_sha256: await mediaHash(metadata, body.video_key, signal) },
+    modalities: captureModalities(body, episode),
+    epistemic_flags: { source_artifact_verified: anchorsVerified },
+    user_decision: { action: 'confirmed', reason_tag: null, corrections: [], decided_at: null },
+    capture: { video_key: body.video_key, index_version: body.index_version, idempotency_key: body.idempotency_key,
+      episode: body.episode, evidence: body.evidence },
+  });
 }
 
 export function createMnemosyneBridge(config) {
   if (!config) return null;
-  const { baseUrl, agentId, agentToken, bankId, scope, taskContextId } = config;
-  const url = new URL(baseUrl);
-  if (!['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) || !['http:', 'https:'].includes(url.protocol)
-    || url.username || url.password || url.search || url.hash || url.pathname !== '/') throw new Error('mnemosyne_loopback_target_required');
-  if (![baseUrl, agentId, agentToken, bankId, scope, taskContextId].every((s) => typeof s === 'string' && s.trim())) {
-    throw new Error('explicit_mnemosyne_target_required');
-  }
-  async function invoke(name, args, signal) {
-    let response;
-    try {
-      response = await (config.fetchImpl || fetch)(new URL('/mcp/sensenow', url), {
-        method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
-          'MCP-Protocol-Version': '2025-06-18', 'X-Agent-Id': agentId, Authorization: `Bearer ${agentToken}`,
-          'X-Task-Context-Id': taskContextId, 'X-Bank-Id': bankId, 'X-Sense-Scope': scope },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name,
-          arguments: { ...args, bank_id: bankId, scope } } }),
-      });
-    } catch { throw new Error('mnemosyne_capture_transport_failed'); }
-    if (!response.ok) throw new Error(`mnemosyne_capture_http_${response.status}`);
-    const reply = await response.json();
-    if (reply.jsonrpc !== '2.0' || reply.id !== 1 || reply.result?.isError || reply.result?.content?.[0]?.type !== 'text') {
-      throw new Error('mnemosyne_invalid_receipt');
-    }
-    return JSON.parse(reply.result.content[0].text);
-  }
-  return {
-    async capture(engine, args, { signal } = {}) {
-      const body = buildEpisodeCapture(engine, args, { bankId, scope });
-      const result = await invoke('sensenow_capture', body, signal);
-      if (result.saved !== true || !result.run_id || !result.observation_ids?.length || !result.evidence_ids?.length
-        || result.bank_id !== bankId || result.scope !== scope || result.actor_id !== agentId
-        || result.episode_id !== args.episodeId || result.origin_verified !== false
-        || result.auto_verified !== false || result.knowledge_activated !== false) throw new Error('mnemosyne_invalid_receipt');
-      return result;
-    },
-    async read({ runId, itemId, anchorIndex }, { signal } = {}) {
-      const result = await invoke('sensenow_read', { run_id: runId, item_id: itemId, anchor_index: anchorIndex }, signal);
-      if (itemId !== undefined) {
-        if (!['audio/wav', 'image/png'].includes(result.media_type) || result.origin_verified !== false
-          || typeof result.content_base64 !== 'string' || sha(Buffer.from(result.content_base64, 'base64')) !== result.sha256) {
-          throw new Error('mnemosyne_invalid_excerpt');
-        }
-      } else if (result.run_id !== runId || result.bank_id !== bankId || result.scope !== scope) {
-        throw new Error('mnemosyne_invalid_receipt');
-      }
-      return result;
-    },
-  };
+  const adapter = new MnemosyneNativeAdapter({ ...config,
+    captureTransport: config.captureTransport ?? (config.taskContextId ? 'auto' : 'rest') });
+  adapter.capture = async (engine, args, { signal } = {}) => adapter.emitPacket(
+    await buildCapturePacket(engine, args, { signal }), { userConfirmed: args.userConfirmed, signal });
+  return adapter;
 }

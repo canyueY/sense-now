@@ -753,3 +753,21 @@ Sense Now 基于 SAOS-3624 的 [dsh-see-now](https://github.com/SAOS-3624/dsh-se
 Windows 的 UIA Python 环境需要 `comtypes` 与 `Pillow`。使用 `multimodal_episodes` 按显式 `videoKey` 查看本地片段及原始证据锚点。宿主可配置 `mnemosyne` 的 `baseUrl`、`agentId`、`agentToken`、`bankId`、`scope` 与 `taskContextId`。其中 `baseUrl` 使用回环地址，`scope` 使用任务所属的场景 ID。
 
 隔离 Node 启用 `MNEMOSYNE_SENSENOW_MCP=1` 后，`mnemosyne_capture` 接收 `videoKey`、`episodeId`、`idempotencyKey` 和本次用户已确认的 `userConfirmed: true`。每次提交校验权限、来源哈希和相应锚点。回执 `run_id` 可传给 `mnemosyne_episode_read` 的 `episodeRunId`。指定 `anchorItemId` 与 `anchorIndex` 后读取对应的 PNG 或 WAV 数据和哈希。感知中的文本属于未验证材料，冲突记录进入 `NeedsReview`。
+
+阶段 D 的 Core 配置使用 `mnemosyne.captureTransport: 'rest'`。宿主通过 `X-Agent-Id` 对应的代理凭证绑定 Bank，既有 MCP 片段环境可继续使用 `taskContextId`。REST 接收 `episodeId` 或显式 `evidenceIds` / 时间范围，单次最多保存 8 条证据。阶段 D 的来源撤权和回执复读针对 REST 写入，MCP 支持原始 PNG / WAV 锚点复读。
+
+宿主可通过 `memorySinks['jsonl-export']` 配置绝对文件路径 `file` 和 `format: 'packet' | 'mem0'`，或通过 `memorySinks['generic-mcp']` 配置 `call(request, { signal })` 和 `emitTool`。MCP 工具接收 `arguments.packet`，成功时返回 `{ saved: true, remoteIds: [...] }`。两种外部适配器都可通过 `secrets` 补充需遮盖的字面值，出站包保留摘要哈希、几何框和时码。宿主可用 `defaultMemorySink` 选择默认适配器，或在 `mnemosyne_capture` 调用时选择已配置的 `memorySink`。
+
+运行 `python scripts/accept-phase-d-step1.py --core <Core 工作树>` 可在临时 SQLite 和回环 HTTP 服务中复验双投递、先验、进化事件与来源撤权。脚本使用合成视频和源绑定索引夹具，需要 Node、FFmpeg 和可导入 Core 的 Python 环境。
+
+阶段 D 的本地感知账本由宿主设置 `evolution.databaseFile` 启用，路径使用独立 SQLite 文件的绝对路径，运行环境为 Node.js 22.13 或更新版本。`mnemosyne_capture` 记录成功提交的确认决策。`capture_decision` 记录确认、可选保存、跳过、纠正与本地撤权反馈，参数沿用同一素材选择和幂等键，可提供显式 `decisionId` 区分多次用户动作。来源在 Core 的撤权继续使用记忆适配器的 `revokeSource`。
+
+`capture_utility` 接受 `packetIds`，从已配置的适配器读取累计检索计数。Mnemosyne 宿主可以配置 `mnemosyne.utilityHitReader(packetIds, { bankId, scope, signal })` 提供检索遥测。分区默认要求同一维度累计至少 3 个来源根和 10 条决策；宿主可用 `evolution.layers` 配置版本内的覆盖层，使用 `topicAliases` 对齐本地术语与 Core 规范词。出现冲突时，回执带 `CONFLICT_CANDIDATE` 与对应的 Claim ID，人工裁决后可显式设置 `reviewedConflict: true` 保存未验证材料。
+
+运行 `python scripts/accept-phase-d-step2.py --core <Core 工作树>` 可用两个临时 SQLite 数据库、合成索引证据和真实 Core 回环服务验收账本、三维分桶、预热与去重冲突分流。
+
+阶段 D 的策略演化可以用 `evolve_policy` 手动触发，或由宿主设置 `evolution.idleEvolutionMs` 启用闲时运行。`evolution_status` 返回当前版本、规则 ID 与事件。降噪规则根据采集输入的 `contentSignature` 生效；宿主也可提供 `evolution.classifyFrame`，按帧的来源、时码和筛选信号给出签名。被降权的帧可通过 `quarantine_list` 查看，`quarantine_rescue` 在用户确认后恢复预览并记录反例。单条撤回和历史回滚分别使用 `revert_rule` 和 `rollback_policy`，来源撤权同步使用 `cleanup_tainted_rules`。
+
+Tier-0 只适用于宿主通过 `evolution.tier0Files` 登记的低风险本地视频。`approve_proposal` 需要针对明确的提案 ID 确认，批准后可使用 `index` 的 `useTier0: true` 读取对应文件。窗口与物理麦克风继续沿用各自的采集授权，记忆提交仍要求用户确认。
+
+宿主可设置 `developerMode: { enabled: true, outputFormat: 'both', outputDir, shadowPolicyVersion }`，在独立目录保存 Markdown 和 JSON 读取报告。`shadowPolicyVersion` 对同一批候选做只读对照。运行 `python scripts/accept-phase-d-step3.py --core <Core 工作树> --output-dir <报告目录>` 可使用合成视频、真实回环 HTTP 和两个临时 SQLite Bank 复验审批、Quarantine、撤权、同步与回滚。
