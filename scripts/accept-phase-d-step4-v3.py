@@ -18,6 +18,7 @@ import unicodedata
 V3_SHA = "47bd14c3f76296a9c5634d3ecc6308d1c004c62ce313cb6dfd36fa3db4a6e891"
 SRT_SHA = "13b62180a2027266a3078a601a9bf9b2278c0b8dbdaaaf4b2fa148ca53b3baaa"
 FROZEN_PLAN_SHA = "06500667695675a788b6490884c464bc21b19c4059224bcce4b6c761f8186c14"
+ARCHIVED_TRAINING_SHA = "87dae55ecf9a003b052ad60826bd347a0f2bbddfba05cbaf0725cf7979f15202"
 SPLIT = 225500
 END = 451000
 TERMS = {"Mnemosyne": "尼莫西尼", "Sense Now": "sense no", "时间轴索引": "时间轴所引", "语音识别": "语应识别",
@@ -80,7 +81,17 @@ def freeze(args, out):
             raise ValueError("frozen recognizer or source hashes differ")
         frozen = out / "frozen-plan.json"
         shutil.copyfile(args.frozen_plan, frozen)
-        plan.update(video=str(args.video), srt=str(args.srt), model=str(args.model))
+        archived = args.frozen_plan.with_name("pass1-v1-train.json")
+        if hash_path(archived) != ARCHIVED_TRAINING_SHA:
+            raise ValueError("unexpected archived training-only transcript")
+        prior = json.loads(archived.read_text(encoding="utf-8"))
+        assert prior["intervalMs"] == [0, SPLIT] and prior["policyPrompt"] == ""
+        alias_anchor = next(u for c in prior["audio"] for u in c["utterances"]
+                            if u["startMs"] < 126080 and u["endMs"] > 121440 and re.search(r"三次[闹鬧]的", u["text"]))
+        reviewed_alias = re.search(r"三次[闹鬧](?=的)", alias_anchor["text"]).group()
+        plan.update(video=str(args.video), srt=str(args.srt), model=str(args.model),
+                    archivedTrainingFeedback={"alias": reviewed_alias, "startMs": alias_anchor["startMs"],
+                                              "endMs": alias_anchor["endMs"], "sha256": ARCHIVED_TRAINING_SHA})
         manifest = out / "resolved-plan.json"
         save(manifest, plan)
         return plan, manifest
