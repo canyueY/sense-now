@@ -57,6 +57,17 @@ test('rollback gate tolerates only word and sentence time drift up to 20 ms', ()
   after.audio[0].utterances[0].text = 'ac';
   assert.equal(compareRollback(before, after).stableBytesIdentical, false);
   after.audio[0].utterances[0].text = 'ab';
+  const word = after.audio[0].utterances[0].words.pop();
+  const missing = compareRollback(before, after);
+  assert.equal(missing.passed, false);
+  assert.equal(missing.uncomparableTimeFieldCount, 2);
+  assert.deepEqual(missing.timeDifferences[1], {
+    path: ['audio', 0, 'utterances', 0, 'words', 0, 'endMs'], before: 50, after: null, deltaMs: null,
+  });
+  after.audio[0].utterances[0].words.push(word);
+  word.endMs = null;
+  assert.equal(compareRollback(before, after).passed, false);
+  word.endMs = 50;
   after.audio[0].vad.spans[0].startMs = 1;
   assert.equal(compareRollback(before, after).passed, false);
 });
