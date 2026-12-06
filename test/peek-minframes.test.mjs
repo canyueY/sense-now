@@ -53,10 +53,14 @@ test('peek 队列空时返回 null，不再凭空截一张', { skip }, async () 
       opts: { maxFrames: 3 },
     });
 
-    // 刚开 1.5 秒：已经在解帧了（lastSeen 有值），但还不够封箱（要 3 帧 / 15 秒）。
-    // 这正是旧实现出问题的时刻 —— `flushNow()` 会把 lastSeen 塞成一张新图交出去。
-    await sleep(1500);
-    const st = runner.status();
+    // 等首帧解码完成，此时还未凑满自动封箱所需的帧数。
+    // 旧实现会通过 `flushNow()` 把这一帧塞进一张新图。
+    const deadline = Date.now() + 10_000;
+    let st = runner.status();
+    while (st.frames === 0 && st.pending === 0 && Date.now() < deadline) {
+      await sleep(50);
+      st = runner.status();
+    }
     assert.ok(st.frames > 0, '前置条件：已经在采帧了');
     assert.equal(st.pending, 0, '前置条件：还没封箱，队列该是空的');
 
