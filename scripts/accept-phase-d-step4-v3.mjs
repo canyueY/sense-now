@@ -26,7 +26,7 @@ const { size, mtimeMs } = statSync(plan.video);
 const index = { manifest: { indexVersion: `v3-${plan.hashes.video.slice(0, 16)}` },
   metadata: { path: plan.video, size, mtimeMs, fingerprint: contentHash(`${plan.video}|${size}|${mtimeMs}`) } };
 const asr = createAsrAdapter({ name: 'faster-whisper', command: SN_ASR_PYTHON,
-  args: [join(script, 'asr-runner.py'), '--model', plan.model], timeoutMs: 120000 });
+  args: [join(script, 'asr-runner.py'), '--model', plan.model, '--deterministic'], timeoutMs: 120000 });
 const ocr = createOcrWorker({ pythonPath: SN_OCR_PYTHON, scriptPath: join(script, 'ocr-runner.py') });
 const hints = { appOrChannel: 'v3_offscreen', sceneKey: 'slide_talk', topicKey: 'sense_now',
   personKey: 'narrator', topicHint: 'Sense Now' };
@@ -246,12 +246,13 @@ try {
   const restored = await active();
   assert.equal(restored.sha256, v1.sha256);
   const replay = await pass('rollback-v1-heldout', plan.splitMs, plan.endMs);
-  assert.ok(replay.canonical === before.canonical, 'rollback read differs from the original held-out v1 read');
+  const allRollbackOutputsByteIdentical = replay.canonical === before.canonical;
   save('governance.json', { root, stages: screen, initialPolicy: v1, evolvedPolicy: v2, restoredPolicy: restored,
     validation: evolved.event.patch_diff.validation, sourceCount: 1, proposedUnapprovedAttempts: 1, unapprovedReads: 0,
     manualRuleRevived: false, recoveredPngSHA256: received[0], quarantineRescue: item.item_id,
     taintedRules: cleanup.event.reverted_rule_ids, taintedRulesRevived: 0, revokedCoreRunIds: revoked.staleRunIds,
-    rereadStatus: 403, allRollbackOutputsByteIdentical: true, events });
+    rereadStatus: 403, allRollbackOutputsByteIdentical, events });
+  assert.ok(allRollbackOutputsByteIdentical, 'rollback read differs from the original held-out v1 read');
 } finally {
   tool.closeEvolution();
   ocr.stop();
