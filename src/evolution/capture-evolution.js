@@ -6,6 +6,7 @@ import { PerceptionPolicyEvolver } from './policy-evolver.js';
 import { noiseRule, ruleOnlyFields, termKey } from './policy-rules.js';
 import { createDeveloperReporter, createReadTrace, reportSections } from './developer-report.js';
 import { createAsrLexiconCorrector } from './asr-lexicon.js';
+import { confirmSuggestedTermCorrection, generateSuggestedTermCorrections } from './term-suggester.js';
 
 const flags = { origin_verified: false, claim_confidence_delta: 0 };
 const sceneBySignature = new Map([['slide_table', 'slide_talk'], ['code_terminal', 'terminal']]);
@@ -225,6 +226,23 @@ export function createCaptureEvolution(config, developerMode) {
       ledger.prepareDecision({ ...input, ...partitions.normalize(input) });
     },
     record: (...args) => partitions.recordDecision(decisionInput(...args)),
+    suggestTermCorrections: ({ utterances, visualTexts, priorLexicon, windowMs, maxSuggestions } = {}) => {
+      const active = evolver.effective();
+      const existingRules = Object.values(active.snapshot.rules).filter((r) => r.kind === 'lexicon');
+      return generateSuggestedTermCorrections({
+        utterances, visualTexts, priorLexicon, existingRules, windowMs, maxSuggestions,
+      });
+    },
+    confirmTermCorrection: ({ suggestion, userConfirmed, decisionMeta = {} } = {}) => {
+      const active = evolver.effective();
+      return confirmSuggestedTermCorrection({
+        ledger,
+        partitions,
+        suggestion,
+        userConfirmed,
+        decisionMeta: { policyVersion: active.version, ...decisionMeta },
+      });
+    },
     close: () => ledger.close(),
     isRevoked: (rootSourceId) => evolver.isRevoked(rootSourceId),
     refreshUtilityHits: (sink, packetIds, signal) => ledger.refreshUtilityHits(sink, packetIds, { signal }),
