@@ -53,6 +53,7 @@ export function createAsrAdapter({
         language: input.language || null,
         offsetMs,
         chunkId,
+        ...(typeof input.initialPrompt === 'string' && input.initialPrompt.trim() ? { initial_prompt: input.initialPrompt.slice(0, 384) } : {}),
         ...(input.vad === 'silero' ? { vad: 'silero' } : {}),
       });
 

@@ -230,6 +230,7 @@ export async function analyzeCaptureBundle({
   bundle,
   tempRoot,
   asr,
+  initialPrompt,
   audioVisual,
   capabilities: capOpts = {},
   speakerMerge: mergeOpts = null,
@@ -310,6 +311,7 @@ export async function analyzeCaptureBundle({
         offsetMs: 0, // 已裁到 slice；返回时间为 slice-local
         chunkId,
         language: capOpts.language || null,
+        ...(initialPrompt ? { initialPrompt } : {}),
       }, { signal });
       if (asrOut.ok) {
         capabilities.asr = 'ready';

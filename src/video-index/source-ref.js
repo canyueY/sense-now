@@ -75,6 +75,10 @@ export function attachIndexOptionsToDescriptor(sourceDescriptor, indexOptions = 
   if (indexOptions?.cacheMedia === true) {
     base.cacheMedia = true;
   }
+  if (indexOptions?.initialPrompt) base.initialPrompt = indexOptions.initialPrompt;
+  for (const key of ['perceptionFrameFilter', 'perceptionTextObserver', 'perceptionReadComplete']) {
+    if (typeof indexOptions?.[key] === 'function') base[key] = indexOptions[key];
+  }
   return base;
 }
 

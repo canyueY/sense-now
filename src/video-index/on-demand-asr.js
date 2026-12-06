@@ -98,6 +98,7 @@ export async function runOnDemandAsrWindows({
   mediaPath = null,
   audioPath = null,
   asr,
+  initialPrompt,
   extractAudio = null,
   tempDir,
   policy,
@@ -153,6 +154,7 @@ export async function runOnDemandAsrWindows({
       offsetMs: w.startMs,
       chunkId,
       language: null,
+      ...(initialPrompt ? { initialPrompt } : {}),
     }, { signal });
     if (!asrOut?.ok) continue;
     for (const u of asrOut.utterances || []) {

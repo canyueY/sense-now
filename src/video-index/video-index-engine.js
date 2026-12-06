@@ -199,6 +199,7 @@ export function createVideoIndexEngine({
     analysisPolicy: rawPolicy = null,
   } = {}) {
     const policy = normalizeAnalysisPolicy(rawPolicy, { capabilities: capOpts });
+    const initialPrompt = sourceDescriptor?.initialPrompt;
     aborted(signal);
     if (!chunk || (chunk.startMs == null && !chunk.chunkId && !sourceDescriptor?.captureBundle)) {
       throw new Error('chunk required');
@@ -219,6 +220,7 @@ export function createVideoIndexEngine({
         bundle,
         tempRoot,
         asr,
+        initialPrompt,
         audioVisual,
         capabilities: capOpts,
         speakerMerge: mergeOpts || capOpts.speakerMerge || null,
@@ -320,6 +322,7 @@ export function createVideoIndexEngine({
           signal,
           ocr,
           asr,
+          initialPrompt,
           extractAudio: async (opts) => extractAudio({
             ...opts,
             ffmpegPath,
@@ -448,6 +451,7 @@ export function createVideoIndexEngine({
             offsetMs,
             chunkId: chunk.chunkId,
             language: capOpts.language || null,
+            ...(initialPrompt ? { initialPrompt } : {}),
           }, { signal });
           if (asrOut.ok) {
             const tagged = (asrOut.utterances || []).map((u) => ({
@@ -546,7 +550,8 @@ export function createVideoIndexEngine({
               runner: adapters.remoteFfmpeg || null,
             });
             byteUsage.downloaded += fr.byteUsage?.downloaded || 0;
-            storyboard.push({
+            if (!sourceDescriptor.perceptionFrameFilter?.({ videoKey, timestampMs: mid, sourceKind: 'video_file',
+              reason: 'chunk_midpoint', png: readFileSync(pngOut) })) storyboard.push({
               frameId: frameIdOf({ videoKey, timestampMs: mid, contentHash: contentHash(String(mid)) }),
               timestampMs: mid,
               imageRef: pngOut,
@@ -589,6 +594,8 @@ export function createVideoIndexEngine({
               } catch {
                 continue;
               }
+              if (sourceDescriptor?.perceptionFrameFilter?.({ videoKey, timestampMs: ts, sourceKind: 'video_file',
+                reason: 'chunk_lightweight', png })) continue;
               const ch = contentHash(png);
               const roi = { x: 0, y: 0, width: w, height: h };
               const fid = frameIdOf({ videoKey, timestampMs: ts, roi, contentHash: ch });
@@ -654,12 +661,15 @@ export function createVideoIndexEngine({
       }
     }
 
+    const policyFields = sourceDescriptor?.perceptionTextObserver
+      ? utterances.flatMap(({ text }) => sourceDescriptor.perceptionTextObserver(text)) : [];
     return {
       chunkManifest: null, // 由 controller 组装
       utterances,
       events,
       speakers,
       storyboard,
+      ...(policyFields.length ? { ruleOnlyFields: policyFields } : {}),
       evidence,
       chapters,
       speakerEmbeddings, // 私有运行时字段；controller 不得写入 chunk JSON
@@ -730,6 +740,9 @@ export function createVideoIndexEngine({
       analysisPolicy: rawPolicy = undefined,
       secondPassConfirmation = null,
       durationMs: hintedDurationMs = null,
+      initialPrompt,
+      perceptionFrameFilter,
+      perceptionTextObserver,
     } = options;
 
     aborted(signal);
@@ -995,6 +1008,7 @@ export function createVideoIndexEngine({
           const asrOut = await asr.analyze({
             videoKey,
             audioPath,
+            ...(initialPrompt ? { initialPrompt } : {}),
           }, { signal });
           adapterVersions[asr.name] = asr.version;
           if (asrOut.ok) {
@@ -1084,6 +1098,8 @@ export function createVideoIndexEngine({
         for (const entry of pipe.log) {
           const fr = byT.get(entry.t) || frames.find((f) => Math.abs(f.t - entry.t) < 0.05);
           const png = fr ? encodePng(fr.buf, width, height, { level: 3 }) : null;
+          if (perceptionFrameFilter?.({ videoKey, timestampMs: Math.round(entry.t * 1000), sourceKind: 'video_file',
+            reason: entry.via, png })) continue;
           indexer.onKeep({
             t: entry.t,
             via: entry.via,
@@ -1427,9 +1443,10 @@ export function createVideoIndexEngine({
       if (!allEvidence.some((x) => x.evidenceId === e.evidenceId)) allEvidence.push(e);
     }
 
+    const policyFields = perceptionTextObserver ? subPack.utterances.flatMap(({ text }) => perceptionTextObserver(text)) : [];
     store.commit(videoKey, {
       manifest,
-      metadata: { ...metadata, fingerprint, profile },
+      metadata: { ...metadata, fingerprint, profile, ...(policyFields.length ? { rule_only_fields: policyFields } : {}) },
       chapters,
       topics,
       entityOverview,
@@ -1526,6 +1543,7 @@ export function createVideoIndexEngine({
     confirmation = false,
     signal,
     analysisPolicy: rawPolicy = undefined,
+    initialPrompt,
   } = {}) {
     aborted(signal);
     if (!videoKey || !planHash) {
@@ -1609,6 +1627,7 @@ export function createVideoIndexEngine({
       windows: plan.windows,
       mediaPath,
       asr,
+      initialPrompt,
       extractAudio,
       tempDir,
       policy,
@@ -2673,6 +2692,7 @@ export function createVideoIndexEngine({
         if (!id || !/^\d{6}$/.test(id)) id = allocateNextChunkId(videoKey);
         const out = await indexChunk({
           ...args,
+          sourceDescriptor: attachIndexOptionsToDescriptor(args.sourceDescriptor, opts),
           chunk: { ...args.chunk, chunkId: id },
           mediaPath: null,
         });
@@ -2828,6 +2848,7 @@ export function createVideoIndexEngine({
     analysisPolicy: rawPolicy = undefined,
     confirmation = null,
     retryPlan = null,
+    initialPrompt,
   } = {}) {
     // 二次分析确认：ask/auto_once 守卫（无 URL 时也可仅确认计划）
     if (confirmation?.planHash || retryPlan) {
@@ -2925,6 +2946,7 @@ export function createVideoIndexEngine({
             }),
           mediaPath,
           asr,
+          initialPrompt,
           extractAudio,
           tempDir,
           policy,
@@ -3022,7 +3044,7 @@ export function createVideoIndexEngine({
       videoKey,
       durationMs: descriptor.durationMs || 0,
       sourceMode: 'refine',
-      sourceDescriptor: descriptor,
+      sourceDescriptor: attachIndexOptionsToDescriptor(descriptor, { initialPrompt }),
       capabilities: policy ? { asr: policy.asr.mode === 'full' ? 'on' : policy.asr.mode === 'off' ? 'off' : 'auto' } : { asr: 'auto' },
       execution: 'background',
       analysisPolicy: policy || undefined,

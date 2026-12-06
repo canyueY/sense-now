@@ -195,6 +195,9 @@ export function createJobController({
             jobs.releaseLock(videoKey, { nonce: lock.lock?.nonce });
           } catch { /* ignore */ }
           live.delete(job.jobId);
+          return { jobId: job.jobId, videoKey, state: 'failed' };
+        }).then((result) => sourceDescriptor?.perceptionReadComplete?.(result)).catch((e) => {
+          log(`background read report failed: ${e.message}`);
         });
       });
       return {
@@ -347,7 +350,8 @@ export function createJobController({
               speakers: speakers.length,
             },
             byteUsage: out.byteUsage || { downloaded: 0, temporaryPeak: 0, outputBytes: 0 },
-            provenance: out.provenance || { generatedAt: new Date().toISOString() },
+            provenance: { ...(out.provenance || { generatedAt: new Date().toISOString() }),
+              ...(out.ruleOnlyFields?.length ? { rule_only_fields: out.ruleOnlyFields } : {}) },
             error: out.error || null,
           },
           utterances,
