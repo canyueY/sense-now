@@ -41,7 +41,7 @@ export function createDeveloperReporter(config) {
 
 export function createReadTrace(action, startedAt) {
   return { action, startedAt, raw: 0, admitted: 0, dropped: {}, quarantine: [], ruleHits: new Map(),
-    lexicalHits: 0, correctionMatches: 0, hitVersions: new Map(), shadow: null };
+    lexicalHits: 0, correctionMatches: 0, appliedCorrections: 0, correctionsByRule: new Map(), hitVersions: new Map(), shadow: null };
 }
 
 export function reportSections(trace, result, events, completedAt) {
@@ -69,6 +69,7 @@ export function reportSections(trace, result, events, completedAt) {
     evolution: { decisionIds: meta.decision ? [meta.decision.decision_id] : [], events: applied },
     attribution: { byRule: [...trace.ruleHits].map(([ruleId, hits]) => ({ ruleId, hits })),
       redundantWithKnown: trace.dropped.REDUNDANT_WITH_KNOWN ?? 0, lexicalHits: trace.lexicalHits, correctionMatches: trace.correctionMatches,
+      appliedAsrCorrections: trace.appliedCorrections, asrCorrectionsByRule: Object.fromEntries(trace.correctionsByRule),
       ...(trace.shadow ? { shadowDryRun: { ...trace.shadow, activeRaw: trace.raw, activeAdmitted: trace.admitted } } : {}) },
   };
 }

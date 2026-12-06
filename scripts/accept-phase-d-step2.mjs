@@ -53,7 +53,7 @@ const engine = {
     return { ok: true, videoKey: 'file:main', state: 'ready' };
   },
 };
-const config = { engine, rootDir: dir, mnemosyne: native, evolution: { databaseFile: file, layers,
+const config = { engine, rootDir: dir, mnemosyne: native, evolution: { databaseFile: file, layers, enableAsrLexiconPrompt: true,
   topicAliases: { 尼莫西尼: 'Mnemosyne' } },
   memorySinks: { 'jsonl-export': { file: join(dir, 'packets.jsonl') },
     'generic-mcp': { emitTool: 'store_observation', call: async ({ id }) => ({
