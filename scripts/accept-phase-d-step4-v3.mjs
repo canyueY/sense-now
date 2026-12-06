@@ -154,7 +154,9 @@ async function pass(name, from, to) {
 }
 
 function sourceSelection(start, end) {
-  const candidates = [...evidence.values()].filter((row) => row.kind === 'asr' && row.startMs >= start && row.endMs <= end);
+  const overlap = ({ startMs, endMs }) => Math.min(endMs, end) - Math.max(startMs, start);
+  const candidates = [...evidence.values()].filter((row) => row.kind === 'asr' && overlap(row) > 0)
+    .sort((a, b) => overlap(b) - overlap(a) || a.startMs - b.startMs);
   assert.ok(candidates.length, `no real ASR evidence for training range ${start}–${end}`);
   const speech = candidates[0];
   return [speech.provenance.derived_from[0], speech.evidenceId];
@@ -163,6 +165,7 @@ function sourceSelection(start, end) {
 try {
   const v1 = await active();
   await pass('pass1-v1-train', 0, plan.splitMs);
+  console.log('Pass 1 complete. Submitting the predeclared training feedback.');
   // Distinct frame/time selections are feedback on one V3 source, never additional source roots.
   const repeats = frames.filter((frame) => frame.visualRepeat && frame.timestampMs < plan.splitMs).slice(0, 3);
   assert.equal(repeats.length, 3);
@@ -181,6 +184,7 @@ try {
       userConfirmed: true, contentSignature: 'core_tutorial', reasonTag: 'core_window', roiBucket: n < 2 ? 'center_main' : 'top_left' });
     assert.ok(saved.saved && saved.origin_verified === false && saved.claim_confidence_delta === 0);
     decisions.push(saved.decision);
+    console.log(`Training confirmation ${n + 1}/3 reached Core`);
     for (let i = 0; i < [20, 20, 10][n]; i += 1) {
       assert.equal((await native.read({ runId: saved.run_id })).run_id, saved.run_id);
       hits.set(saved.packet_id, (hits.get(saved.packet_id) ?? 0) + 1);
@@ -202,6 +206,7 @@ try {
   save('feedback.json', { decisions, utility, trainingCorrections: plan.trainingCorrections,
     partitions: { roots: 1, minSources: 3, minDecisions: 10, activeScopes: ['global', 'l1:v3_offscreen'] } });
   const evolved = receipt(await act('evolve_policy', { policyVersion: v1.version }));
+  console.log(`Feedback committed. ${evolved.version} passed validation and synced to Core.`);
   const v2 = await active();
   assert.equal(evolved.version, 'v2');
   assert.equal(evolved.event.patch_diff.validation.passed, true);
