@@ -176,7 +176,7 @@ def execute(args, out, root, db, manifest, plan_path):
                      "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_CBWR": "COMPATIBLE",
                      "SN_ACCEPT_DIR": str(root), "SN_ACCEPT_OUT": str(out), "SN_PLAN": str(plan_path), "SN_INPUTS": str(manifest),
                      "SN_ACCEPT_URL": f"http://127.0.0.1:{listener.getsockname()[1]}", "SN_ACCEPT_TOKEN": token,
-                     "SN_ASR_PYTHON": str(args.asr_python), "SN_OCR_PYTHON": sys.executable})
+                     "SN_ASR_PYTHON": str(args.asr_python), "SN_OCR_PYTHON": sys.executable, "SN_ASR_WORKERS": str(args.asr_workers)})
         finally:
             server.should_exit = True
             worker.join(10)
@@ -204,6 +204,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for flag in ("core", "video", "srt", "asr-python", "model", "output-dir"):
         cli.add_argument("--" + flag, type=lambda value: Path(value).resolve(), required=True)
+    cli.add_argument("--asr-workers", type=int, choices=range(1, 7), default=4)
     args = cli.parse_args()
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(args.core / "service" / "src"))
