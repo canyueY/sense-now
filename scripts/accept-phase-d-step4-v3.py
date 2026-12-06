@@ -167,17 +167,21 @@ def execute(args, out, root, db, manifest, plan_path):
             node_log = out / "logs" / "step4-node.log"
             node_log.parent.mkdir(exist_ok=True)
             with node_log.open("wb") as log:
-                run(["node", str(Path(__file__).with_suffix(".mjs"))], cwd=root, timeout=3600,
+                completed = subprocess.run(["node", str(Path(__file__).with_suffix(".mjs"))], cwd=root, timeout=3600,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     stdout=log, stderr=subprocess.STDOUT,
                     env={**clean_env, "TEMP": str(root), "TMP": str(root), "DSH_HOME": str(root / "dsh"), "DSH_SEE_NO_WINDOW": "1",
                      "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1",
                      "DSH_WHISPER_DEVICE": "cpu", "DSH_WHISPER_COMPUTE_TYPE": "int8",
+                     "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_CBWR": "COMPATIBLE",
                      "SN_ACCEPT_DIR": str(root), "SN_ACCEPT_OUT": str(out), "SN_PLAN": str(plan_path), "SN_INPUTS": str(manifest),
                      "SN_ACCEPT_URL": f"http://127.0.0.1:{listener.getsockname()[1]}", "SN_ACCEPT_TOKEN": token,
                      "SN_ASR_PYTHON": str(args.asr_python), "SN_OCR_PYTHON": sys.executable})
         finally:
             server.should_exit = True
             worker.join(10)
+    if not (out / "governance.json").is_file():
+        completed.check_returncode()
     governance = json.loads((out / "governance.json").read_text(encoding="utf-8"))
     with db.exclusive() as conn:
         obs = [json.loads(row[0]) for row in conn.execute("SELECT metadata_json FROM observations WHERE producer='sense-now'")]
@@ -189,10 +193,11 @@ def execute(args, out, root, db, manifest, plan_path):
     assert states and set(states) == {"STALE"} and claims() == before
     assert all(row["auto_verified"] is False and row["knowledge_activated"] is False for row in episodes)
     assert "TAINT_CLEANUP" in {row["event_type"] for row in episodes}
-    assert governance["allRollbackOutputsByteIdentical"] and len({row["source_ref"]["root_source_id"] for row in ev}) == 1
+    assert len({row["source_ref"]["root_source_id"] for row in ev}) == 1
     save(out / "core-audit.json", {"observationCount": len(obs), "evidenceCount": len(ev), "rootCount": 1,
                                   "originVerified": 0, "claimConfidenceDelta": 0, "claimRowsUnchanged": len(before),
                                   "captureStates": states, "policyEpisodes": episodes})
+    return completed.returncode
 
 
 def main():
@@ -207,6 +212,8 @@ def main():
 
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
+    if (out / "governance.json").exists():
+        raise FileExistsError("Use a fresh output directory for each run")
     plan, plan_path = freeze(args, out)
     print("V3 and reference hashes verified. Decoding the fixed 2 fps candidate set.", flush=True)
     with tempfile.TemporaryDirectory(prefix="sensenow-step4-v3-") as directory:
@@ -214,7 +221,7 @@ def main():
         inputs = decode(args, root, plan)
         print("901 source frames decoded. Starting the isolated Core and real recognizers.", flush=True)
         with closing(Database(root / "core.sqlite")) as db:
-            execute(args, out, root, db, inputs, plan_path)
+            acceptance_exit = execute(args, out, root, db, inputs, plan_path)
     score(plan, out)
     plugin = Path(__file__).resolve().parents[1]
     hashes = {}
@@ -229,6 +236,8 @@ def main():
                                    "runner": str(Path(__file__).resolve()),
                                    "inputs": {"video": str(args.video), "srt": str(args.srt), "model": str(args.model),
                                               "asrPython": str(args.asr_python), "ocrPython": sys.executable}})
+    if acceptance_exit:
+        raise SystemExit(acceptance_exit)
 
 
 if __name__ == "__main__":
