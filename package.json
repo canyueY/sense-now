@@ -40,6 +40,8 @@
     "./memory-sinks/mnemosyne-native": "./src/memory-sinks/mnemosyne-native.js",
     "./memory-sinks/generic-mcp": "./src/memory-sinks/generic-mcp.js",
     "./memory-sinks/jsonl-export": "./src/memory-sinks/jsonl-export.js",
+    "./primitives": "./src/primitives/index.js",
+    "./evolution/term-suggester": "./src/evolution/term-suggester.js",
     "./video-index/schema": "./src/video-index/schema.js",
     "./video-index/ids": "./src/video-index/ids.js",
     "./video-index/evidence-package": "./src/video-index/evidence-package.js",
