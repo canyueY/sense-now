@@ -44,6 +44,7 @@
     "./visual": "./src/visual/index.js",
     "./enrichment": "./src/enrichment/index.js",
     "./playbooks": "./src/playbooks/index.js",
+    "./phase-e-pipeline": "./src/phase-e-pipeline.js",
     "./evolution/term-suggester": "./src/evolution/term-suggester.js",
     "./video-index/schema": "./src/video-index/schema.js",
     "./video-index/ids": "./src/video-index/ids.js",
