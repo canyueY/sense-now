@@ -556,6 +556,7 @@ async function registerAll(ctx, config = {}) {
       memorySinks: config.memorySinks || {},
       defaultMemorySink: config.defaultMemorySink,
       capturePlaybook: config.capturePlaybook,
+      playbookEngine: config.playbookEngine,
       evolution: config.evolution,
       developerMode: config.developerMode,
       perception: config.perception || {},

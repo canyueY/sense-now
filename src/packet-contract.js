@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { PLAYBOOK_AUDIO_POLICY_SCHEMA, resolvePlaybookAudioPolicy } from './playbooks/audio-policy.js';
+import { PLAYBOOK_AUDIO_POLICY_SCHEMA, packetAudioPolicy } from './playbooks/audio-policy.js';
 
 export const PACKET_VERSION = 'sensenow.packet.v1';
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -45,7 +45,7 @@ export function validateGroundedMultimodalPacket(packet, { playbook } = {}) {
   const context = packet?.source_context;
   const flags = packet?.epistemic_flags;
   const decision = packet?.user_decision;
-  const policy = playbook === undefined ? undefined : resolvePlaybookAudioPolicy(playbook);
+  const policy = playbook === undefined ? undefined : packetAudioPolicy(playbook);
   if (packet?.contract_version !== PACKET_VERSION
     || ![packet.packet_id, packet.root_source_id, packet.episode_id].every((value) => string(value, 512))
     || !['video_file', 'desktop_window', 'live_capture'].includes(context?.source_kind)
@@ -65,7 +65,7 @@ export function validateGroundedMultimodalPacket(packet, { playbook } = {}) {
 }
 
 export function buildGroundedMultimodalPacket(fields, { playbook } = {}) {
-  const policy = resolvePlaybookAudioPolicy(playbook);
+  const policy = packetAudioPolicy(playbook);
   const modalities = Array.isArray(fields.modalities) ? fields.modalities.map((row) => {
     if (row == null || !Object.hasOwn(row, 'audio_segment')) return row;
     const { audio_segment, ...modality } = row;
