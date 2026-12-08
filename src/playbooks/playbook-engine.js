@@ -33,8 +33,10 @@ function canonicalBytes(spec) {
  * - WCD/PCD domain tagging & CR-20 5-axis restrained expression output
  */
 export class PlaybookEngine {
-  constructor({ seedPlaybooks = SEED_PLAYBOOKS, clock = () => new Date().toISOString() } = {}) {
+  constructor({ seedPlaybooks = SEED_PLAYBOOKS, clock = () => new Date().toISOString(), audioLedger = null } = {}) {
     this.clock = clock;
+    this.audioLedger = audioLedger;
+    this.revokedRoots = new Set();
     this.active = new Map();
     this.history = new Map();
     this.tombstones = new Map(); // playbookId -> Set(ruleId)
@@ -51,7 +53,32 @@ export class PlaybookEngine {
   }
 
   getPlaybook(playbookId, version = null) {
-    return playbookView(this.#snapshot(playbookId, version));
+    return this.#view(this.#snapshot(playbookId, version));
+  }
+
+  #blockedRules(playbookId) {
+    return new Set([...this.tombstones.get(playbookId), ...(this.audioLedger?.ruleTombstones(playbookId) ?? [])]);
+  }
+
+  #view(spec) {
+    const view = playbookView(spec);
+    for (const id of this.#blockedRules(spec.id)) delete view.rules?.[id];
+    return view;
+  }
+
+  routeAudio(playbookId, query) {
+    const config = this.getPlaybook(playbookId).audio_escalation;
+    if (!this.audioLedger) throw new Error('audio_route_ledger_required');
+    return this.audioLedger.route(playbookId, config ?? { mode: 'off' }, query, this.clock());
+  }
+
+  isAudioRevoked(rootSourceId) {
+    return this.revokedRoots.has(rootSourceId) || (this.audioLedger?.isRevoked(rootSourceId) ?? false);
+  }
+
+  readAudio(rootSourceId, wavSha256) {
+    if (!this.audioLedger) throw new Error('audio_route_ledger_required');
+    return this.audioLedger.readWav(rootSourceId, wavSha256);
   }
 
   #snapshot(playbookId, version) {
@@ -71,7 +98,7 @@ export class PlaybookEngine {
   }
 
   listPlaybooks() {
-    return [...this.active.values()].map(playbookView);
+    return [...this.active.values()].map((spec) => this.#view(spec));
   }
 
   /**
@@ -158,15 +185,16 @@ export class PlaybookEngine {
     const current = this.active.get(playbookId);
     if (!current) throw new Error('unknown_playbook');
     const hist = this.history.get(playbookId);
-    const tombstones = this.tombstones.get(playbookId);
+    const tombstones = this.#blockedRules(playbookId);
 
     const nextNum = hist.size + 1;
     const nextVersion = `v${nextNum}`;
     const next = clone(current);
     next.version = nextVersion;
+    for (const id of tombstones) delete next.rules?.[id];
 
     for (const field of Object.keys(PLAYBOOK_AUDIO_POLICY_SCHEMA)) {
-      if (Object.hasOwn(patch, field) && patch[field] !== undefined) next[field] = patch[field];
+      if (Object.hasOwn(patch, field) && patch[field] !== undefined) next[field] = field === 'audio_escalation' ? structuredClone(patch[field]) : patch[field];
     }
     resolvePlaybookAudioPolicy(next);
 
@@ -183,7 +211,8 @@ export class PlaybookEngine {
     }
     if (patch.rules && typeof patch.rules === 'object') {
       for (const [ruleId, ruleVal] of Object.entries(patch.rules)) {
-        if (tombstones.has(ruleId)) continue; // Tombstone prevents resurrection
+        if (tombstones.has(ruleId) || (sourceRootIds.length > 0
+          && sourceRootIds.every((root) => this.isAudioRevoked(root)))) continue;
         next.rules[ruleId] = {
           ...(typeof ruleVal === 'object' ? ruleVal : { value: ruleVal }),
           ruleId,
@@ -209,7 +238,7 @@ export class PlaybookEngine {
       ...BASE_FLAGS,
     };
     this.events.push(event);
-    return { playbook: playbookView(next), event, sha256: this.snapshotHash(playbookId), ...BASE_FLAGS };
+    return { playbook: this.#view(next), event, sha256: this.snapshotHash(playbookId), ...BASE_FLAGS };
   }
 
   /**
@@ -244,50 +273,55 @@ export class PlaybookEngine {
       ...BASE_FLAGS,
     };
     this.events.push(event);
-    return { playbook: playbookView(next), event, reverted: existed, ...BASE_FLAGS };
+    return { playbook: this.#view(next), event, reverted: existed, ...BASE_FLAGS };
   }
 
   /**
    * Cascading taint cleanup when Mnemosyne revokes one or more root_source_id values.
    */
   cleanupTaintedPlaybooks(revokedRootSourceIds = []) {
-    const revokedSet = new Set(revokedRootSourceIds);
-    const cleaned = [];
-    for (const [playbookId, current] of this.active.entries()) {
-      const taintedRuleIds = [];
-      for (const [ruleId, rule] of Object.entries(current.rules ?? {})) {
-        const roots = rule.sourceRootIds ?? [];
-        if (roots.length > 0 && roots.every((r) => revokedSet.has(r))) {
-          taintedRuleIds.push(ruleId);
-        }
-      }
-      if (!taintedRuleIds.length) continue;
-      const hist = this.history.get(playbookId);
-      const tombstones = this.tombstones.get(playbookId);
-      const nextVersion = `v${hist.size + 1}`;
-      const next = clone(current);
-      next.version = nextVersion;
-      for (const rid of taintedRuleIds) {
-        delete next.rules[rid];
-        tombstones.add(rid);
-      }
-      hist.set(nextVersion, clone(next));
-      this.active.set(playbookId, next);
-      const event = {
-        eventId: `pbe_${sha256(JSON.stringify([playbookId, nextVersion, 'TAINT_CLEANUP'])).slice(0, 16)}`,
-        playbookId,
-        fromVersion: current.version,
-        toVersion: nextVersion,
-        eventType: 'TAINT_CLEANUP',
-        revertedRuleIds: taintedRuleIds,
-        revokedRootSourceIds: [...revokedSet],
-        createdAt: this.clock(),
-        ...BASE_FLAGS,
-      };
-      this.events.push(event);
-      cleaned.push({ playbookId, taintedRuleIds, toVersion: nextVersion, event });
+    const revoked = [...new Set(revokedRootSourceIds)];
+    if (revoked.some((root) => typeof root !== 'string' || !root.trim() || root.length > 512)) {
+      throw new Error('invalid_audio_root');
     }
-    return { cleaned, totalCleanedRules: cleaned.reduce((s, c) => s + c.taintedRuleIds.length, 0), ...BASE_FLAGS };
+    const prepare = () => {
+      const known = new Set([...this.revokedRoots, ...(this.audioLedger?.revokedRoots() ?? []), ...revoked]);
+      const changes = [];
+      for (const [playbookId, hist] of this.history) {
+        const blocked = this.#blockedRules(playbookId);
+        const current = this.active.get(playbookId);
+        const tainted = new Set();
+        for (const snapshot of [...hist.values(), current]) {
+          for (const [id, rule] of Object.entries(snapshot.rules ?? {})) {
+            const roots = rule.sourceRootIds ?? [];
+            if (!blocked.has(id) && roots.length && roots.every((root) => known.has(root))) tainted.add(id);
+          }
+        }
+        if (!tainted.size) continue;
+        const next = clone(current);
+        next.version = 'v' + (hist.size + 1);
+        const ids = [...tainted];
+        for (const id of [...blocked, ...ids]) delete next.rules[id];
+        const event = {
+          eventId: 'pbe_' + sha256(JSON.stringify([playbookId, next.version, 'TAINT_CLEANUP'])).slice(0, 16),
+          playbookId, fromVersion: current.version, toVersion: next.version, eventType: 'TAINT_CLEANUP',
+          revertedRuleIds: ids, revokedRootSourceIds: revoked, createdAt: this.clock(), ...BASE_FLAGS,
+        };
+        changes.push({ playbookId, hist, next, ids, event });
+      }
+      this.audioLedger?.revoke(revoked, changes.flatMap(({ playbookId, ids }) => ids.map((id) => [playbookId, id])));
+      return changes;
+    };
+    const changes = this.audioLedger ? this.audioLedger.transaction(prepare) : prepare();
+    for (const root of revoked) this.revokedRoots.add(root);
+    const cleaned = changes.map(({ playbookId, hist, next, ids, event }) => {
+      for (const id of ids) this.tombstones.get(playbookId).add(id);
+      hist.set(next.version, clone(next));
+      this.active.set(playbookId, next);
+      this.events.push(event);
+      return { playbookId, taintedRuleIds: ids, toVersion: next.version, event };
+    });
+    return { cleaned, totalCleanedRules: cleaned.reduce((sum, change) => sum + change.taintedRuleIds.length, 0), ...BASE_FLAGS };
   }
 
   /**
@@ -315,7 +349,7 @@ export class PlaybookEngine {
     };
     this.events.push(event);
     return {
-      playbook: playbookView(restored),
+      playbook: this.#view(restored),
       event,
       sha256: this.snapshotHash(playbookId),
       ...BASE_FLAGS,

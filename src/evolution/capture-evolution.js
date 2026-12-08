@@ -17,7 +17,7 @@ export function captureApp(packet) {
   return packet.root_source_id.startsWith('sense-now:bilibili:') ? 'bilibili' : 'file';
 }
 
-export function createCaptureEvolution(config, developerMode) {
+export function createCaptureEvolution(config, developerMode, { playbookEngine } = {}) {
   if (!config?.databaseFile) return null;
   const ledger = new CaptureDecisionLedger(config);
   let partitions, evolver, reporter;
@@ -180,18 +180,27 @@ export function createCaptureEvolution(config, developerMode) {
     return sink?.sinkType === 'mnemosyne-native' ? sha256(JSON.stringify([sink.url.origin, sink.agentId, sink.bankId, sink.scope])) : null;
   }
 
+  async function cleanupTainted(sink, options) {
+    const result = await evolver.cleanupTaintedRules(sink, options);
+    if (playbookEngine) {
+      const roots = ledger.db.prepare('SELECT root_source_id FROM policy_revoked_sources').all();
+      playbookEngine.cleanupTaintedPlaybooks(roots.map(({ root_source_id }) => root_source_id));
+    }
+    return result;
+  }
+
   async function operate(action, args, sink, signal) {
     const target = targetFor(sink);
     let result;
     if (action === 'evolve_policy') {
-      if (target) await evolver.cleanupTaintedRules(sink, { signal, target });
+      if (target) await cleanupTainted(sink, { signal, target });
       const prior = await queryPriming(sink, { topicHint: args.topicHint, signal });
       result = evolver.evolvePolicy(args.policyVersion, { priorTerms: evolver.admittedPriors(prior.entityLexicon,
         Object.values(evolver.effective().snapshot.rules)), target });
     } else if (action === 'approve_proposal') {
       result = evolver.approveProposal(args.proposalId, args.userConfirmed, { target });
     } else if (action === 'cleanup_tainted_rules') {
-      result = await evolver.cleanupTaintedRules(sink, { signal, target });
+      result = await cleanupTainted(sink, { signal, target });
     } else if (action === 'evolution_status') {
       const active = evolver.effective(args.policyVersion);
       return { version: active.version, policy: active.snapshot, sha256: sha256(active.bytes), events: evolver.events({ version: active.version }) };

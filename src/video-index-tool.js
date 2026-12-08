@@ -420,13 +420,14 @@ export function createVideoIndexTool({
   memorySinks = {},
   defaultMemorySink = 'mnemosyne-native',
   capturePlaybook,
+  playbookEngine = null,
   evolution = null,
   developerMode = null,
   perception = {},
 } = {}) {
   const memoryBridge = createMnemosyneBridge(mnemosyne);
   const packetOptions = (signal) => ({
-    signal, playbook: typeof capturePlaybook === 'function' ? capturePlaybook() : capturePlaybook,
+    signal, playbookEngine, playbook: typeof capturePlaybook === 'function' ? capturePlaybook() : capturePlaybook,
   });
   const sinks = new Map([['mnemosyne-native', memoryBridge]]);
   if (memorySinks['generic-mcp']) sinks.set('generic-mcp', new GenericMcpSinkAdapter(memorySinks['generic-mcp']));
@@ -438,7 +439,7 @@ export function createVideoIndexTool({
     adapters: { ...localRecognizers(perception), ...adapters },
     log,
   });
-  const captureEvolution = createCaptureEvolution(evolution, developerMode);
+  const captureEvolution = createCaptureEvolution(evolution, developerMode, { playbookEngine });
   let activeCalls = 0;
   let backgroundReads = 0;
   let lastActivity = Date.now();
@@ -574,6 +575,10 @@ export function createVideoIndexTool({
           }
           captureEvolution.validateDecision(packet, args, sink, priming, decision);
         }
+        if (playbookEngine?.isAudioRevoked(packet.root_source_id)
+          && packet.modalities.some(({ modality }) => modality === 'audio')) {
+          throw new Error('audio_source_revoked');
+        }
         const receipt = await sink.emitPacket(packet, { userConfirmed: args.userConfirmed, signal });
         if (trace) trace.admitted = Number(receipt.saved === true);
         const decision = captureEvolution && receipt.saved === true
@@ -595,6 +600,9 @@ export function createVideoIndexTool({
           await buildCapturePacket(eng, args, packetOptions(signal)), args, args.decisionAction));
         const priming = await prime(captureApp(packet));
         const decision = captureEvolution.record(packet, args, target, priming, packet.user_decision.action);
+        if (packet.user_decision.action === 'revoked') {
+          playbookEngine?.cleanupTaintedPlaybooks([packet.root_source_id]);
+        }
         return { text: '已记录本地感知决策。', meta: { decision, ...captureEvolution.flags } };
       }
 

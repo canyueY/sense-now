@@ -10,7 +10,7 @@ export function decodePcm16Wav(buffer) {
     throw new Error('invalid_wav_header');
   }
   let offset = 12;
-  let channels = 1;
+  let channels = 0;
   let sampleRate = 16000;
   let bitsPerSample = 16;
   let dataOffset = -1;
@@ -20,7 +20,9 @@ export function decodePcm16Wav(buffer) {
     const id = buffer.toString('ascii', offset, offset + 4);
     const size = buffer.readUInt32LE(offset + 4);
     const chunkStart = offset + 8;
+    if (chunkStart + size > buffer.length) throw new Error('invalid_wav_chunk');
     if (id === 'fmt ') {
+      if (size < 16) throw new Error('invalid_wav_format_chunk');
       const audioFormat = buffer.readUInt16LE(chunkStart);
       if (audioFormat !== 1) throw new Error('unsupported_wav_format');
       channels = buffer.readUInt16LE(chunkStart + 2);
@@ -29,14 +31,15 @@ export function decodePcm16Wav(buffer) {
       if (bitsPerSample !== 16) throw new Error('unsupported_wav_bit_depth');
     } else if (id === 'data') {
       dataOffset = chunkStart;
-      dataSize = Math.min(size, buffer.length - chunkStart);
+      dataSize = size;
       break;
     }
     offset = chunkStart + size + (size % 2);
   }
   if (dataOffset < 0 || dataSize <= 0) throw new Error('wav_data_chunk_missing');
 
-  const frameCount = Math.floor(dataSize / (channels * 2));
+  if (!channels || !sampleRate || dataSize % (channels * 2)) throw new Error('invalid_wav_frame_format');
+  const frameCount = dataSize / (channels * 2);
   const samples = new Float32Array(frameCount);
   for (let i = 0; i < frameCount; i += 1) {
     let sum = 0;

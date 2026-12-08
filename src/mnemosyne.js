@@ -4,7 +4,7 @@ import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, relative } from 'node:path';
 import { buildGroundedMultimodalPacket, sha256 } from './packet-contract.js';
 import { MnemosyneNativeAdapter } from './memory-sinks/mnemosyne-native.js';
-import { resolvePlaybookAudioPolicy } from './playbooks/audio-policy.js';
+import { packetAudioPolicy } from './playbooks/audio-policy.js';
 import { decodePcm16Wav } from './primitives/audio-rhythm-mood.js';
 import { contentHash, videoKeyOf } from './video-index/ids.js';
 import { buildMultimodalEpisodes, frameBox } from './video-index/multimodal-episode.js';
@@ -18,7 +18,7 @@ function revisionOf(view) {
     : version;
 }
 
-export function buildCapture(engine, args, target, episode = null) {
+export function buildCapture(engine, args, target, episode = null, playbookEngine = null) {
   if (args.userConfirmed !== true) throw new Error('capture_authorization_required');
   if (!args.idempotencyKey || typeof args.idempotencyKey !== 'string') throw new Error('idempotency_key_required');
   const selected = args.evidenceIds;
@@ -41,6 +41,9 @@ export function buildCapture(engine, args, target, episode = null) {
     const item = { id: e.evidenceId, ref: e.ref, kind: e.kind, start_ms: e.startMs, end_ms: e.endMs,
       index_content_hash: e.contentHash ?? null, provenance: e.provenance || {} };
     let data;
+    if (e.kind === 'audio' && playbookEngine?.isAudioRevoked(`sense-now:${args.videoKey}`)) {
+      throw new Error('audio_source_revoked');
+    }
     if (e.kind === 'frame' || e.kind === 'audio') {
       if (!e.sourceFile) throw new Error('capture_frame_bytes_unavailable');
       const file = realpathSync(engine.store.resolveEvidenceFile(args.videoKey, e.sourceFile));
@@ -75,7 +78,7 @@ export function buildCapture(engine, args, target, episode = null) {
       : { claim: args.mnemosyneClaim || null }), evidence };
 }
 
-function episodeCapture(engine, args, target) {
+function episodeCapture(engine, args, target, playbookEngine) {
   if (args.userConfirmed !== true) throw new Error('capture_authorization_required');
   if (args.mnemosyneClaim) throw new Error('claim_proposal_requires_governed_workflow');
   if (!/^[a-f0-9]{64}$/.test(args.episodeId ?? '')) throw new Error('explicit_episode_required');
@@ -89,12 +92,12 @@ function episodeCapture(engine, args, target) {
     ...episode.screen.map((row) => row.evidenceId),
     ...episode.audio.flatMap((row) => [row.source.evidenceId, row.evidenceId])];
   const body = buildCapture(engine, { ...args, evidenceIds: [...new Set(required)], startMs: undefined, endMs: undefined,
-    expectedIndexVersion: manifest.indexVersion }, target, episode);
+    expectedIndexVersion: manifest.indexVersion }, target, episode, playbookEngine);
   return { body, metadata, episode };
 }
 
-export function buildEpisodeCapture(engine, args, target) {
-  return episodeCapture(engine, args, target).body;
+export function buildEpisodeCapture(engine, args, target, { playbookEngine } = {}) {
+  return episodeCapture(engine, args, target, playbookEngine).body;
 }
 
 async function mediaHash(metadata, videoKey, signal) {
@@ -149,12 +152,12 @@ function captureModalities(body, episode, audioPolicy) {
   });
 }
 
-export async function buildCapturePacket(engine, args, { signal, playbook } = {}) {
+export async function buildCapturePacket(engine, args, { signal, playbook, playbookEngine } = {}) {
   if (args.mnemosyneClaim) throw new Error('claim_proposal_requires_governed_workflow');
-  const audioPolicy = resolvePlaybookAudioPolicy(playbook);
+  const audioPolicy = packetAudioPolicy(playbook);
   const target = {};
-  const { body, metadata, episode } = args.episodeId ? episodeCapture(engine, args, target) : {
-    body: buildCapture(engine, args, target),
+  const { body, metadata, episode } = args.episodeId ? episodeCapture(engine, args, target, playbookEngine) : {
+    body: buildCapture(engine, args, target, null, playbookEngine),
     metadata: engine.loadQueryableIndex(args.videoKey, { startMs: args.startMs, endMs: args.endMs }).index?.metadata,
   };
   const root = `sense-now:${body.video_key}`;
@@ -174,12 +177,16 @@ export async function buildCapturePacket(engine, args, { signal, playbook } = {}
   const episodeId = episode?.episodeId ?? sha256(JSON.stringify([root, body.index_version,
     body.evidence.map((row) => row.id).sort()]));
   const sourceKind = metadata?.capture ? 'live_capture' : body.video_key.startsWith('capture:') ? 'desktop_window' : 'video_file';
+  const mediaSha = await mediaHash(metadata, body.video_key, signal);
+  if (playbookEngine?.isAudioRevoked(root) && body.evidence.some((item) => item.kind === 'audio')) {
+    throw new Error('audio_source_revoked');
+  }
   return buildGroundedMultimodalPacket({
     packet_id: `pkt_${sha256(JSON.stringify([root, episodeId, body.index_version, body.idempotency_key]))}`,
     root_source_id: root,
     episode_id: episodeId,
     source_context: { source_kind: sourceKind, app_or_channel: metadata?.capture?.app ?? metadata?.owner ?? null,
-      window_or_video_title: metadata?.title ?? null, media_sha256: await mediaHash(metadata, body.video_key, signal) },
+      window_or_video_title: metadata?.title ?? null, media_sha256: mediaSha },
     modalities: captureModalities(body, episode, audioPolicy),
     epistemic_flags: { source_artifact_verified: anchorsVerified },
     user_decision: { action: 'confirmed', reason_tag: null, corrections: [], decided_at: null },
@@ -192,7 +199,7 @@ export function createMnemosyneBridge(config) {
   if (!config) return null;
   const adapter = new MnemosyneNativeAdapter({ ...config,
     captureTransport: config.captureTransport ?? (config.taskContextId ? 'auto' : 'rest') });
-  adapter.capture = async (engine, args, { signal, playbook } = {}) => adapter.emitPacket(
-    await buildCapturePacket(engine, args, { signal, playbook }), { userConfirmed: args.userConfirmed, signal });
+  adapter.capture = async (engine, args, { signal, playbook, playbookEngine } = {}) => adapter.emitPacket(
+    await buildCapturePacket(engine, args, { signal, playbook, playbookEngine }), { userConfirmed: args.userConfirmed, signal });
   return adapter;
 }
