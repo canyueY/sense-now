@@ -419,11 +419,15 @@ export function createVideoIndexTool({
   mnemosyne = null,
   memorySinks = {},
   defaultMemorySink = 'mnemosyne-native',
+  capturePlaybook,
   evolution = null,
   developerMode = null,
   perception = {},
 } = {}) {
   const memoryBridge = createMnemosyneBridge(mnemosyne);
+  const packetOptions = (signal) => ({
+    signal, playbook: typeof capturePlaybook === 'function' ? capturePlaybook() : capturePlaybook,
+  });
   const sinks = new Map([['mnemosyne-native', memoryBridge]]);
   if (memorySinks['generic-mcp']) sinks.set('generic-mcp', new GenericMcpSinkAdapter(memorySinks['generic-mcp']));
   if (memorySinks['jsonl-export']) sinks.set('jsonl-export', new ExternalJsonlExportAdapter(memorySinks['jsonl-export']));
@@ -546,7 +550,7 @@ export function createVideoIndexTool({
       if (action === 'mnemosyne_capture') {
         if (!sink) return { text: '所选记忆适配器需要宿主预先配置。', meta: { ok: false, saved: false,
           reason: sinkType === 'mnemosyne-native' ? 'mnemosyne_unconfigured' : 'memory_sink_unconfigured' } };
-        let packet = await buildCapturePacket(eng, args, { signal });
+        let packet = await buildCapturePacket(eng, args, packetOptions(signal));
         let priming;
         let review;
         let ruleOnlyFields = [];
@@ -588,7 +592,7 @@ export function createVideoIndexTool({
         }
         const target = sink ?? { sinkType: 'standalone' };
         const packet = validateGroundedMultimodalPacket(captureEvolution.withDecision(
-          await buildCapturePacket(eng, args, { signal }), args, args.decisionAction));
+          await buildCapturePacket(eng, args, packetOptions(signal)), args, args.decisionAction));
         const priming = await prime(captureApp(packet));
         const decision = captureEvolution.record(packet, args, target, priming, packet.user_decision.action);
         return { text: '已记录本地感知决策。', meta: { decision, ...captureEvolution.flags } };

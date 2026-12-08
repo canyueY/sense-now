@@ -42,7 +42,8 @@ export function redactOutboundPacket(packet, secrets = []) {
         bbox: row.bbox ?? null, frame_pts_ms: row.frame_pts_ms, artifact_sha256: row.artifact_sha256 ?? null,
         extraction_status: row.modality === 'frame_text' ? row.extraction_status : null }
       : { modality: row.modality, channel: row.channel ?? null, text: clean(row.text) ?? null,
-        t_start_ms: row.t_start_ms, t_end_ms: row.t_end_ms, artifact_sha256: row.artifact_sha256 ?? null }),
+        t_start_ms: row.t_start_ms, t_end_ms: row.t_end_ms, artifact_sha256: row.artifact_sha256 ?? null,
+        ...(row.audio_segment ? { audio_segment: { ...row.audio_segment } } : {}) }),
     epistemic_flags: { source_artifact_verified: flags.source_artifact_verified,
       origin_verified: false, claim_confidence_delta: 0, status: 'NeedsReview' },
     user_decision: { action: decision.action, reason_tag: clean(decision.reason_tag) ?? null,

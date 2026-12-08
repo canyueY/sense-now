@@ -1,4 +1,5 @@
 import { sha256 } from '../packet-contract.js';
+import { PLAYBOOK_AUDIO_POLICY_SCHEMA, resolvePlaybookAudioPolicy } from './audio-policy.js';
 import { SEED_PLAYBOOKS } from './seed-playbooks.js';
 
 const BASE_FLAGS = Object.freeze({ origin_verified: false, claim_confidence_delta: 0 });
@@ -6,6 +7,10 @@ const DOMAINS = new Set(['WCD', 'PCD']);
 
 function clone(obj) {
   return JSON.parse(JSON.stringify(obj));
+}
+
+function playbookView(spec) {
+  return { ...clone(spec), ...resolvePlaybookAudioPolicy(spec) };
 }
 
 function canonicalBytes(spec) {
@@ -37,6 +42,7 @@ export class PlaybookEngine {
     this.costLedger = [];
 
     for (const seed of seedPlaybooks) {
+      resolvePlaybookAudioPolicy(seed);
       const spec = clone(seed);
       this.active.set(spec.id, spec);
       this.history.set(spec.id, new Map([[spec.version, clone(spec)]]));
@@ -45,22 +51,27 @@ export class PlaybookEngine {
   }
 
   getPlaybook(playbookId, version = null) {
+    return playbookView(this.#snapshot(playbookId, version));
+  }
+
+  #snapshot(playbookId, version) {
     const hist = this.history.get(playbookId);
     if (!hist) throw new Error('unknown_playbook');
     if (version) {
       const found = hist.get(version);
       if (!found) throw new Error('unknown_playbook_version');
-      return clone(found);
+      return found;
     }
-    return clone(this.active.get(playbookId));
+    return this.active.get(playbookId);
   }
 
   snapshotHash(playbookId, version = null) {
-    return sha256(canonicalBytes(this.getPlaybook(playbookId, version)));
+    // Resolve defaults in views only so snapshots created before this extension retain their hashes.
+    return sha256(canonicalBytes(this.#snapshot(playbookId, version)));
   }
 
   listPlaybooks() {
-    return [...this.active.values()].map((p) => clone(p));
+    return [...this.active.values()].map(playbookView);
   }
 
   /**
@@ -154,6 +165,11 @@ export class PlaybookEngine {
     const next = clone(current);
     next.version = nextVersion;
 
+    for (const field of Object.keys(PLAYBOOK_AUDIO_POLICY_SCHEMA)) {
+      if (Object.hasOwn(patch, field) && patch[field] !== undefined) next[field] = patch[field];
+    }
+    resolvePlaybookAudioPolicy(next);
+
     if (patch.vlmPolicy && typeof patch.vlmPolicy === 'object') {
       const mergedVlm = { ...next.vlmPolicy, ...patch.vlmPolicy };
       mergedVlm.maxCalls = Math.min(2, Math.max(1, mergedVlm.maxCalls ?? 2));
@@ -193,7 +209,7 @@ export class PlaybookEngine {
       ...BASE_FLAGS,
     };
     this.events.push(event);
-    return { playbook: clone(next), event, sha256: this.snapshotHash(playbookId), ...BASE_FLAGS };
+    return { playbook: playbookView(next), event, sha256: this.snapshotHash(playbookId), ...BASE_FLAGS };
   }
 
   /**
@@ -228,7 +244,7 @@ export class PlaybookEngine {
       ...BASE_FLAGS,
     };
     this.events.push(event);
-    return { playbook: clone(next), event, reverted: existed, ...BASE_FLAGS };
+    return { playbook: playbookView(next), event, reverted: existed, ...BASE_FLAGS };
   }
 
   /**
@@ -299,7 +315,7 @@ export class PlaybookEngine {
     };
     this.events.push(event);
     return {
-      playbook: clone(restored),
+      playbook: playbookView(restored),
       event,
       sha256: this.snapshotHash(playbookId),
       ...BASE_FLAGS,

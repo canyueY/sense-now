@@ -4,6 +4,8 @@ import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, relative } from 'node:path';
 import { buildGroundedMultimodalPacket, sha256 } from './packet-contract.js';
 import { MnemosyneNativeAdapter } from './memory-sinks/mnemosyne-native.js';
+import { resolvePlaybookAudioPolicy } from './playbooks/audio-policy.js';
+import { decodePcm16Wav } from './primitives/audio-rhythm-mood.js';
 import { contentHash, videoKeyOf } from './video-index/ids.js';
 import { buildMultimodalEpisodes, frameBox } from './video-index/multimodal-episode.js';
 
@@ -108,7 +110,7 @@ async function mediaHash(metadata, videoKey, signal) {
   return hash.digest('hex');
 }
 
-function captureModalities(body, episode) {
+function captureModalities(body, episode, audioPolicy) {
   const anchorById = new Map(body.evidence.map((item) => [item.id, item]));
   return body.evidence.flatMap((item) => {
     const p = item.provenance;
@@ -132,13 +134,24 @@ function captureModalities(body, episode) {
           t_start_ms: row.startMs, t_end_ms: row.endMs,
           artifact_sha256: anchorById.get(row.source?.evidenceId ?? p.derived_from?.[0])?.sha256 ?? null }));
     }
-    return [{ evidence_id, modality: item.kind, channel: item.kind === 'audio' ? p.channel ?? null : null,
-      text: item.text ?? null, t_start_ms: item.start_ms, t_end_ms: item.end_ms, artifact_sha256: item.sha256 }];
+    const modality = { evidence_id, modality: item.kind, channel: item.kind === 'audio' ? p.channel ?? null : null,
+      text: item.text ?? null, t_start_ms: item.start_ms, t_end_ms: item.end_ms, artifact_sha256: item.sha256 };
+    if (item.kind === 'audio' && audioPolicy.audio_passthrough === 'segment_wav') {
+      const duration_ms = item.end_ms - item.start_ms;
+      const { samples, sampleRate } = decodePcm16Wav(Buffer.from(item.content_base64, 'base64'));
+      const wavDurationMs = samples.length / sampleRate * 1000;
+      if (!Number.isFinite(wavDurationMs) || wavDurationMs <= 0 || wavDurationMs > audioPolicy.max_audio_segment_ms) {
+        throw new Error('invalid_audio_segment_duration');
+      }
+      modality.audio_segment = { wav_sha256: item.sha256, start_ms: item.start_ms, end_ms: item.end_ms, duration_ms };
+    }
+    return [modality];
   });
 }
 
-export async function buildCapturePacket(engine, args, { signal } = {}) {
+export async function buildCapturePacket(engine, args, { signal, playbook } = {}) {
   if (args.mnemosyneClaim) throw new Error('claim_proposal_requires_governed_workflow');
+  const audioPolicy = resolvePlaybookAudioPolicy(playbook);
   const target = {};
   const { body, metadata, episode } = args.episodeId ? episodeCapture(engine, args, target) : {
     body: buildCapture(engine, args, target),
@@ -167,19 +180,19 @@ export async function buildCapturePacket(engine, args, { signal } = {}) {
     episode_id: episodeId,
     source_context: { source_kind: sourceKind, app_or_channel: metadata?.capture?.app ?? metadata?.owner ?? null,
       window_or_video_title: metadata?.title ?? null, media_sha256: await mediaHash(metadata, body.video_key, signal) },
-    modalities: captureModalities(body, episode),
+    modalities: captureModalities(body, episode, audioPolicy),
     epistemic_flags: { source_artifact_verified: anchorsVerified },
     user_decision: { action: 'confirmed', reason_tag: null, corrections: [], decided_at: null },
     capture: { video_key: body.video_key, index_version: body.index_version, idempotency_key: body.idempotency_key,
       episode: body.episode, evidence: body.evidence },
-  });
+  }, { playbook: audioPolicy });
 }
 
 export function createMnemosyneBridge(config) {
   if (!config) return null;
   const adapter = new MnemosyneNativeAdapter({ ...config,
     captureTransport: config.captureTransport ?? (config.taskContextId ? 'auto' : 'rest') });
-  adapter.capture = async (engine, args, { signal } = {}) => adapter.emitPacket(
-    await buildCapturePacket(engine, args, { signal }), { userConfirmed: args.userConfirmed, signal });
+  adapter.capture = async (engine, args, { signal, playbook } = {}) => adapter.emitPacket(
+    await buildCapturePacket(engine, args, { signal, playbook }), { userConfirmed: args.userConfirmed, signal });
   return adapter;
 }
