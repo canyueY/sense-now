@@ -1,0 +1,21 @@
+cff-version: "1.2.0"
+message: "If you use Sense Now in your research, please cite it using the metadata in this file."
+title: "Sense Now (见闻)"
+type: software
+authors:
+  - family-names: Wang
+    given-names: Luo
+    orcid: "https://orcid.org/0009-0008-6416-561X"
+license: Apache-2.0
+repository-code: "https://github.com/canyueY/sense-now"
+abstract: >-
+  A local multimodal plugin for DSH that supports live screen perception and
+  builds subtitle-first, searchable long-video indexes for evidence-grounded
+  question answering.
+references:
+  - type: software
+    title: "Mnemosyne: Personal Cognitive Infrastructure"
+    authors:
+      - name: canyueY
+    doi: "10.5281/zenodo.24723977"
+    repository-code: "https://github.com/canyueY/dsh-mnemosyne"
